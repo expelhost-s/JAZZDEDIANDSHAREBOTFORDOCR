@@ -1,368 +1,201 @@
 #!/usr/bin/env bash
-# ============================================================
-#  JAZZ SPAIN  -  VPS SHARED BOT installer (proot edition)
+# ──────────────────────────────────────────────────────────────────────────────
+#  KlyroCloud VPS Bot - one-click installer
 #
-#  Put install.sh and vps_bot_proot.py in the same folder, then:
-#     bash install.sh                          # menu -> asks token + admin id
-#     bash install.sh <BOT_TOKEN> <ADMIN_ID>   # token/admin pre-filled
-#     bash install.sh <BOT_TOKEN> <ID1,ID2>    # multiple admins
+#  Put this file next to vps_bot_proot.py (and the assets/ folder) and run:
+#      sudo bash install.sh
 #
-#  Optional env vars: PREFIX, BRAND, EXPIRY_DAYS
-# ============================================================
-set -uo pipefail
+#  Skip the questions by passing the values up front:
+#      sudo INSTALL_BOT=yes DISCORD_TOKEN=xxxx PREFIX=2 ADMIN_IDS=123,456 \
+#           HOST_NAME=KlyroCloud SERVER_NAME=MyServer bash install.sh
+#
+#  Re-running is safe: it updates the bot and keeps your .env and database.
+# ──────────────────────────────────────────────────────────────────────────────
+set -euo pipefail
 
-INSTALL_DIR="/opt/vpsbot"
-SERVICE="vpsbot"
-LOG="/tmp/jazz_install.log"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export DEBIAN_FRONTEND=noninteractive
+APP_DIR="${APP_DIR:-/opt/klyrocloud-bot}"
+DATA_DIR="${DISK_DIR:-/var/lib/vpsbot}"
+SERVICE="klyrocloud-bot"
+SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-ESC=$'\033'
-RST="${ESC}[0m"
-RB=(196 202 208 214 220 226 190 154 118 82 46 47 48 49 50 51 45 39 33 27 21 57 93 129 165 201)
-NRB=${#RB[@]}
+c_g=$'\033[1;32m'; c_y=$'\033[1;33m'; c_r=$'\033[1;31m'; c_c=$'\033[1;36m'; c_0=$'\033[0m'
+say()  { echo "${c_c}==>${c_0} $*"; }
+ok()   { echo "${c_g} ✔${c_0} $*"; }
+warn() { echo "${c_y} !${c_0} $*"; }
+die()  { echo "${c_r} ✘ $*${c_0}" >&2; exit 1; }
 
-hide_cursor() { printf '\033[?25l'; }
-show_cursor() { printf '\033[?25h'; }
-trap show_cursor EXIT
-trap 'show_cursor; printf "\n"; exit 130' INT TERM
-
-# ---------------- big letters ----------------
-J=('      _ ' '     | |' '     | |' ' _   | |' '| |__| |' ' \____/ ')
-A=('          ' '    /\    ' '   /  \   ' '  / /\ \  ' ' / ____ \ ' '/_/    \_\')
-Z=(' ______ ' '|___  / ' '   / /  ' '  / /   ' ' / /__  ' '/_____| ')
-S=('  _____ ' ' / ____|' '| (___  ' ' \___ \ ' ' ____) |' '|_____/ ')
-P=(' _____  ' '|  __ \ ' '| |__) |' '|  ___/ ' '| |     ' '|_|     ')
-I=(' _____ ' '|_   _|' '  | |  ' '  | |  ' ' _| |_ ' '|_____|')
-N=(' _   _ ' '| \ | |' '|  \| |' '| . ` |' '| |\  |' '|_| \_|')
-
-ROWS=()
-compose() {
-  local r L ref line
-  for r in 0 1 2 3 4 5; do
-    line=""
-    for L in "$@"; do ref="${L}[$r]"; line+="${!ref}"; done
-    ROWS+=("$line")
-  done
-}
-compose J A Z Z
-compose S P A I N
-NROWS=${#ROWS[@]}
-
-term_cols() { local c; c=$(tput cols 2>/dev/null || echo 80); echo "${c:-80}"; }
-PAD=$(( ($(term_cols) - 40) / 2 )); [ "$PAD" -lt 0 ] && PAD=0
-PADSTR="$(printf '%*s' "$PAD" '')"
-
-# one rainbow frame of the banner (colour sweeps across the letters)
-draw_banner() { # $1 = frame   $2 = delay between rows
-  local f=$1 d=${2:-0} i c line out ch
-  for ((i = 0; i < NROWS; i++)); do
-    line="${ROWS[$i]}"; out=""
-    for ((c = 0; c < ${#line}; c++)); do
-      ch="${line:c:1}"
-      out+="${ESC}[1;38;5;${RB[$(((f + c + i * 2) % NRB))]}m${ch}"
-    done
-    printf '%s%s%s\n' "$PADSTR" "$out" "$RST"
-    [ "$d" != "0" ] && sleep "$d"
-  done
+ask() {  # ask "prompt" -> prints the answer (empty when there is no terminal)
+  local a=""
+  if [ -r /dev/tty ]; then read -r -p "$1" a </dev/tty 2>/dev/null || a=""; fi
+  echo "$a"
 }
 
-header() { # $1 = animation frames   $2 = first-frame row delay
-  local f frames=${1:-20}
-  printf '\033[2J\033[H'
-  for ((f = 0; f < frames; f++)); do
-    ((f > 0)) && printf '\033[%dA' "$NROWS"
-    if ((f == 0)); then draw_banner 0 "${2:-0}"; else draw_banner "$f" 0; fi
-    sleep 0.045
-  done
-}
+[ "$(id -u)" -eq 0 ] || die "Run as root:  sudo bash install.sh"
+[ -f "$SRC_DIR/vps_bot_proot.py" ] || die "vps_bot_proot.py not found next to install.sh ($SRC_DIR)"
 
-typewriter() { # text, colour
-  local t="$1" col="${2:-51}" i
-  printf '%s' "${PADSTR}${ESC}[1;38;5;${col}m"
-  for ((i = 0; i < ${#t}; i++)); do printf '%s' "${t:i:1}"; sleep 0.012; done
-  printf '%s\n' "$RST"
-}
+echo
+echo "${c_g}  KlyroCloud VPS Bot installer${c_0}"
+echo
 
-subtitle() {
-  printf '\n'
-  typewriter "      ✦  V P S   S H A R E D   B O T   I N S T A L L E R  ✦" 51
-  typewriter "                 Powered by JAZZ SPAIN" 213
-  printf '\n'
-}
+if [ "${INSTALL_BOT:-}" != "yes" ]; then
+  ANS="$(ask "  Do you want to install the Shared VPS Bot? (yes/no): ")"
+  case "${ANS,,}" in
+    y|yes) ;;
+    "")    [ -r /dev/tty ] && { echo "  No answer - cancelled."; exit 0; } ;;   # no terminal at all -> continue only if INSTALL_BOT=yes
+    *)     echo "  Cancelled. Nothing was installed."; exit 0 ;;
+  esac
+fi
 
-menu_box() {
-  local c1="${ESC}[1;38;5;45m" c2="${ESC}[1;38;5;46m" c3="${ESC}[1;38;5;196m" cw="${ESC}[1;97m"
-  printf '%s%s╔════════════════════════════════════════╗%s\n' "$PADSTR" "$c1" "$RST"
-  printf '%s%s║%s  %s[1]%s  VPS SHARED BOT                      %s║%s\n' "$PADSTR" "$c1" "$RST" "$c2" "$cw" "$c1" "$RST"
-  printf '%s%s║%s  %s[0]%s  EXIT                                %s║%s\n' "$PADSTR" "$c1" "$RST" "$c3" "$cw" "$c1" "$RST"
-  printf '%s%s╚════════════════════════════════════════╝%s\n\n' "$PADSTR" "$c1" "$RST"
-}
-
-# ---------------- helpers ----------------
-info() { printf '  \033[32m[+]\033[0m %s\n' "$*"; }
-warn() { printf '  \033[33m[!]\033[0m %s\n' "$*"; }
-die()  { show_cursor; printf '\n  \033[31m[x]\033[0m %s\n' "$*" >&2; [ -f "$LOG" ] && { printf '  --- last log lines ---\n' >&2; tail -n 15 "$LOG" >&2; }; exit 1; }
-
-ask_yn() { # returns 0 for yes, 1 for no
-  local a
-  while true; do
-    read -rp "  $1 (Y/N): " a || return 1
-    case "$a" in
-      [Yy]|[Yy][Ee][Ss]) return 0 ;;
-      [Nn]|[Nn][Oo])     return 1 ;;
-      *) warn "Type Y for yes or N for no." ;;
+# ── 1. system packages ────────────────────────────────────────────────────────
+say "Installing system packages"
+if command -v apt-get >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq python3 python3-pip python3-venv curl ca-certificates tar gzip procps \
+      fonts-dejavu-core >/dev/null
+  if ! apt-get install -y -qq proot >/dev/null 2>&1; then
+    warn "proot is not in your apt repositories - downloading a static build"
+    ARCH="$(uname -m)"
+    case "$ARCH" in
+      x86_64|amd64)  URL="https://proot.gitlab.io/proot/bin/proot" ;;
+      *) die "No proot build for $ARCH - install proot manually and re-run" ;;
     esac
-  done
-}
-
-goodbye() {
-  local f
-  printf '\n'
-  hide_cursor
-  for ((f = 0; f < 25; f++)); do
-    printf '\r%s%s' "$PADSTR" "${ESC}[1;38;5;${RB[$((f % NRB))]}m   ✦ Goodbye from JAZZ SPAIN ✦   ${RST}"
-    sleep 0.05
-  done
-  printf '\n\n'
-  show_cursor
-}
-
-# ---------------- progress / spinner ----------------
-TOTAL=10
-DONE=0
-progress() {
-  local w=34 filled=$((DONE * 34 / TOTAL)) pct=$((DONE * 100 / TOTAL)) bar="" i
-  for ((i = 0; i < w; i++)); do
-    if ((i < filled)); then bar+="█"; else bar+="░"; fi
-  done
-  printf '  \033[38;5;%sm[%s]\033[0m %3d%%\n' "${RB[$((DONE * 2 % NRB))]}" "$bar" "$pct"
-}
-
-spin() { # pid msg
-  local pid=$1 msg=$2 i=0 fr=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
-  while kill -0 "$pid" 2>/dev/null; do
-    printf '\r  \033[38;5;%sm%s\033[0m %s ' "${RB[$(((i * 2) % NRB))]}" "${fr[$((i % 10))]}" "$msg"
-    i=$((i + 1)); sleep 0.1
-  done
-}
-
-step() { # msg cmd...
-  local msg="$1" rc; shift
-  "$@" >>"$LOG" 2>&1 &
-  local pid=$!
-  spin "$pid" "$msg"
-  wait "$pid"; rc=$?
-  DONE=$((DONE + 1))
-  printf '\r\033[K'
-  if [ "$rc" -eq 0 ]; then
-    printf '  \033[32m✔\033[0m %s\n' "$msg"
-  else
-    printf '  \033[31m✘\033[0m %s\n' "$msg"
+    curl -fsSL "$URL" -o /usr/local/bin/proot && chmod +x /usr/local/bin/proot \
+      || die "Could not download proot"
   fi
-  progress
-  return "$rc"
-}
+elif command -v dnf >/dev/null 2>&1; then
+  dnf install -y -q python3 python3-pip curl tar gzip procps-ng proot dejavu-sans-fonts
+elif command -v apk >/dev/null 2>&1; then
+  apk add --no-cache python3 py3-pip curl tar gzip procps proot ttf-dejavu
+else
+  die "Unsupported system (need apt, dnf or apk)"
+fi
+command -v proot >/dev/null 2>&1 || die "proot is still missing"
+ok "system packages ready ($(proot --version 2>&1 | head -1))"
 
-# ---------------- install steps ----------------
-s_update()  { apt-get update -qq; }
-s_pkgs()    { apt-get install -y -qq python3 python3-venv python3-pip curl ca-certificates tar gzip procps >/dev/null; }
-s_proot() {
-  if ! command -v proot >/dev/null 2>&1; then
-    if ! apt-get install -y -qq proot >/dev/null 2>&1; then
-      local arch
-      case "$(uname -m)" in
-        x86_64) arch=x86_64 ;;
-        aarch64|arm64) arch=aarch64 ;;
-        *) echo "unsupported CPU: $(uname -m)"; return 1 ;;
-      esac
-      curl -fsSL -o /usr/local/bin/proot \
-        "https://github.com/proot-me/proot/releases/download/v5.3.0/proot-v5.3.0-${arch}-static" || return 1
-      chmod +x /usr/local/bin/proot
-    fi
+# ── 2. copy the bot ───────────────────────────────────────────────────────────
+say "Installing the bot to $APP_DIR"
+mkdir -p "$APP_DIR" "$DATA_DIR"
+if [ "$SRC_DIR" != "$APP_DIR" ]; then
+  cp -f "$SRC_DIR/vps_bot_proot.py" "$APP_DIR/vps_bot_proot.py"
+  if [ -d "$SRC_DIR/assets" ]; then
+    mkdir -p "$APP_DIR/assets"
+    cp -rf "$SRC_DIR/assets/." "$APP_DIR/assets/"
   fi
-  proot --version
-}
-s_files() {
-  mkdir -p "$INSTALL_DIR" /var/lib/vpsbot
-  cp "$BOT_SRC" "$INSTALL_DIR/vps_bot.py"
-}
-s_venv()    { python3 -m venv "$INSTALL_DIR/venv" && "$INSTALL_DIR/venv/bin/pip" install -q --upgrade pip; }
-s_pip()     { "$INSTALL_DIR/venv/bin/pip" install -q "discord.py>=2.3" python-dotenv; }
-s_env() {
-  cat > "$INSTALL_DIR/.env" <<EOF
+fi
+ok "files copied"
+
+# ── 3. python environment ────────────────────────────────────────────────────
+say "Setting up Python packages (this takes a minute)"
+if [ ! -x "$APP_DIR/venv/bin/python" ]; then
+  python3 -m venv "$APP_DIR/venv"
+fi
+"$APP_DIR/venv/bin/pip" install -q --upgrade pip
+"$APP_DIR/venv/bin/pip" install -q "discord.py>=2.4" python-dotenv pillow
+"$APP_DIR/venv/bin/python" -c "import discord, dotenv, PIL; print('discord.py', discord.__version__)" >/dev/null \
+  || die "Python packages failed to install"
+ok "python packages ready"
+
+# ── 4. configuration (.env) ──────────────────────────────────────────────────
+ENV_FILE="$APP_DIR/.env"
+if [ -f "$ENV_FILE" ] && [ -z "${DISCORD_TOKEN:-}" ]; then
+  ok "keeping your existing $ENV_FILE"
+else
+  say "Configuration"
+  TOKEN="${DISCORD_TOKEN:-}"
+  [ -n "$TOKEN" ] || TOKEN="$(ask "  Discord bot token: ")"
+  [ -n "$TOKEN" ] || die "A Discord bot token is required"
+  PFX="${PREFIX:-}"
+  [ -n "$PFX" ] || PFX="$(ask "  Command prefix [2]: ")"
+  ADMINS="${ADMIN_IDS:-}"
+  [ -n "$ADMINS" ] || ADMINS="$(ask "  Admin Discord user ID(s), comma separated: ")"
+  HOSTN="${HOST_NAME:-}"
+  [ -n "$HOSTN" ] || HOSTN="$(ask "  Host name shown as 'Host:' inside every VPS [KlyroCloud]: ")"
+  SRVN="${SERVER_NAME:-}"
+  [ -n "$SRVN" ] || SRVN="$(ask "  Server name (replaces KlyroCloud in the bot and in every VPS) [KlyroCloud]: ")"
+  cat > "$ENV_FILE" <<EOF
 DISCORD_TOKEN=${TOKEN}
 ADMIN_IDS=${ADMINS}
-PREFIX=${PREFIX:-2}
-BRAND="${BRAND:-JAZZ SPAIN}"
+PREFIX=${PFX:-2}
+SERVER_NAME=${SRVN:-KlyroCloud}
+HOST_NAME=${HOSTN:-KlyroCloud}
 EXPIRY_DAYS=${EXPIRY_DAYS:-30}
-DISK_DIR=/var/lib/vpsbot
-DB_PATH=${INSTALL_DIR}/vpsbot.db
+DEFAULT_VPS_LIMIT=${DEFAULT_VPS_LIMIT:-3}
+LIVE_INTERVAL=1
+DISK_DIR=${DATA_DIR}
+DB_PATH=${APP_DIR}/vpsbot.db
 EOF
-  chmod 600 "$INSTALL_DIR/.env"
-}
-s_runner() {
-  cat > "$INSTALL_DIR/run.sh" <<EOF
-#!/usr/bin/env bash
-cd ${INSTALL_DIR}
-while true; do
-  ${INSTALL_DIR}/venv/bin/python ${INSTALL_DIR}/vps_bot.py
-  echo "[run.sh] bot exited, restarting in 5s"
-  sleep 5
-done
-EOF
-  chmod +x "$INSTALL_DIR/run.sh"
+  chmod 600 "$ENV_FILE"
+  ok "wrote $ENV_FILE"
+fi
 
-  if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-    echo systemd > "$INSTALL_DIR/mode"
-    cat > "/etc/systemd/system/${SERVICE}.service" <<EOF
+# ── 5. helper scripts ────────────────────────────────────────────────────────
+cat > "$APP_DIR/run.sh" <<EOF
+#!/usr/bin/env bash
+cd "$APP_DIR"
+exec "$APP_DIR/venv/bin/python" vps_bot_proot.py
+EOF
+chmod +x "$APP_DIR/run.sh"
+
+cat > /usr/local/bin/klyrobot <<EOF
+#!/usr/bin/env bash
+# klyrobot start|stop|restart|status|logs|edit
+APP="$APP_DIR"
+SVC="$SERVICE"
+use_systemd() { command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files 2>/dev/null | grep -q "^\$SVC.service"; }
+pid() { pgrep -f "\$APP/venv/bin/python vps_bot_proot.py" | head -1; }
+case "\${1:-status}" in
+  start)   if use_systemd; then systemctl start "\$SVC"; else
+             [ -n "\$(pid)" ] && { echo "already running (pid \$(pid))"; exit 0; }
+             nohup "\$APP/run.sh" >>"\$APP/bot.log" 2>&1 & disown; sleep 1; echo "started (pid \$(pid))"; fi ;;
+  stop)    if use_systemd; then systemctl stop "\$SVC"; else [ -n "\$(pid)" ] && kill "\$(pid)" && echo stopped || echo "not running"; fi ;;
+  restart) "\$0" stop; sleep 1; "\$0" start ;;
+  status)  if use_systemd; then systemctl status "\$SVC" --no-pager; else [ -n "\$(pid)" ] && echo "running (pid \$(pid))" || echo "stopped"; fi ;;
+  logs)    if use_systemd; then journalctl -u "\$SVC" -f -n 100; else tail -n 100 -f "\$APP/bot.log"; fi ;;
+  edit)    \${EDITOR:-nano} "\$APP/.env" && echo "now run: klyrobot restart" ;;
+  *)       echo "usage: klyrobot start|stop|restart|status|logs|edit" ;;
+esac
+EOF
+chmod +x /usr/local/bin/klyrobot
+
+# ── 6. start it ───────────────────────────────────────────────────────────────
+say "Starting the bot"
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+  cat > "/etc/systemd/system/${SERVICE}.service" <<EOF
 [Unit]
-Description=JAZZ SPAIN VPS Shared Bot (proot)
+Description=KlyroCloud VPS Bot
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=${INSTALL_DIR}
-ExecStart=${INSTALL_DIR}/venv/bin/python ${INSTALL_DIR}/vps_bot.py
+WorkingDirectory=${APP_DIR}
+ExecStart=${APP_DIR}/venv/bin/python vps_bot_proot.py
 Restart=always
 RestartSec=5
-# keep the VPS processes alive when the bot is restarted
 KillMode=process
 
 [Install]
 WantedBy=multi-user.target
 EOF
-    systemctl daemon-reload
-    systemctl enable "$SERVICE"
-  else
-    echo nohup > "$INSTALL_DIR/mode"
-  fi
-}
-s_helper() {
-  cat > /usr/local/bin/vpsbot <<'EOF'
-#!/usr/bin/env bash
-D=/opt/vpsbot
-MODE=$(cat "$D/mode" 2>/dev/null || echo nohup)
-running() { pgrep -f "$D/vps_bot.py" >/dev/null 2>&1; }
-case "${1:-status}" in
-  start)
-    if [ "$MODE" = systemd ]; then systemctl start vpsbot
-    elif running; then echo "already running"
-    else setsid nohup bash "$D/run.sh" >>"$D/bot.log" 2>&1 < /dev/null & echo $! > "$D/bot.pid"; fi ;;
-  stop)
-    if [ "$MODE" = systemd ]; then systemctl stop vpsbot
-    else pkill -f "$D/run.sh" 2>/dev/null; pkill -f "$D/vps_bot.py" 2>/dev/null; rm -f "$D/bot.pid"; fi ;;
-  restart) "$0" stop; sleep 2; "$0" start ;;
-  status)
-    if [ "$MODE" = systemd ]; then systemctl status vpsbot --no-pager
-    elif running; then echo "bot is RUNNING"; else echo "bot is STOPPED"; exit 1; fi ;;
-  logs)
-    if [ "$MODE" = systemd ]; then journalctl -u vpsbot -f
-    else tail -n 50 -f "$D/bot.log"; fi ;;
-  *) echo "usage: vpsbot start|stop|restart|status|logs" ;;
-esac
-EOF
-  chmod +x /usr/local/bin/vpsbot
-}
-s_start() { /usr/local/bin/vpsbot start; }
+  systemctl daemon-reload
+  systemctl enable "$SERVICE" >/dev/null 2>&1 || true
+  systemctl restart "$SERVICE"
+  MODE="systemd service (auto-starts on boot)"
+else
+  warn "systemd not available (container?) - running in the background instead"
+  klyrobot restart || true
+  MODE="background process (start it again after a reboot with: klyrobot start)"
+fi
 
-# ---------------- main installer ----------------
-run_install() {
-  [ "$(id -u)" -eq 0 ] || die "Run as root:  sudo bash install.sh"
-  command -v apt-get >/dev/null 2>&1 || die "This installer supports Debian/Ubuntu (apt) only."
-
-  BOT_SRC=""
-  for f in "$SCRIPT_DIR/vps_bot_proot.py" "$SCRIPT_DIR/vps_bot.py"; do
-    [ -f "$f" ] && { BOT_SRC="$f"; break; }
-  done
-  [ -n "$BOT_SRC" ] || die "vps_bot_proot.py not found next to install.sh ($SCRIPT_DIR)"
-
-  printf '\n'
-  if [ -z "$TOKEN" ]; then
-    read -rsp "  Discord bot token (hidden): " TOKEN; printf '\n'
-  fi
-  if [ -z "$ADMINS" ]; then
-    read -rp "  Admin Discord user ID (comma-separated for many): " ADMINS
-  fi
-  ADMINS="${ADMINS// /}"
-  [ -n "$TOKEN" ] || die "Bot token cannot be empty."
-  [[ "$ADMINS" =~ ^[0-9]+(,[0-9]+)*$ ]] || die "Admin ID must be numbers only (e.g. 123456789012345678)."
-
-  : > "$LOG"
-  printf '\n'
-  hide_cursor
-  DONE=0
-  step "Updating package lists"        s_update  || die "apt update failed"
-  step "Installing Python & tools"     s_pkgs    || die "package install failed"
-  step "Installing proot"              s_proot   || die "could not install proot"
-  step "Copying bot files"             s_files   || die "copy failed"
-  step "Creating Python environment"   s_venv    || die "venv failed"
-  step "Installing discord.py"         s_pip     || die "pip install failed"
-  step "Writing configuration (.env)"  s_env     || die ".env failed"
-  step "Creating service & runner"     s_runner  || die "service setup failed"
-  step "Installing 'vpsbot' command"   s_helper  || die "helper install failed"
-  step "Starting the bot"              s_start   || die "could not start the bot"
-  show_cursor
-
-  sleep 4
-  printf '\n'
-  if /usr/local/bin/vpsbot status >/dev/null 2>&1; then
-    local f
-    for ((f = 0; f < 30; f++)); do
-      printf '\r%s%s' "$PADSTR" "${ESC}[1;38;5;${RB[$((f % NRB))]}m   ★ JAZZ SPAIN VPS SHARED BOT IS RUNNING! ★   ${RST}"
-      sleep 0.05
-    done
-    printf '\n'
-  else
-    warn "Bot did not stay running. Check logs:  vpsbot logs   (or tail -n 50 $INSTALL_DIR/bot.log)"
-  fi
-
-  cat <<EOF
-
-  Done.  Useful commands:
-    vpsbot status        # is it running?
-    vpsbot logs          # live logs
-    vpsbot restart       # restart the bot
-    vpsbot stop|start
-    nano ${INSTALL_DIR}/.env   # edit config, then: vpsbot restart
-
-  In Discord, type:  ${PREFIX:-2}help
-  Note: if this container itself restarts, run  vpsbot start  once.
-
-EOF
-}
-
-# ---------------- entry ----------------
-TOKEN="${1:-${DISCORD_TOKEN:-}}"
-ADMINS="${2:-${ADMIN_IDS:-}}"
-
-hide_cursor
-header 50 0.04
-subtitle
-show_cursor
-menu_box
-
-while true; do
-  read -rp "  Select option » " CH || { goodbye; exit 0; }
-  case "$CH" in
-    1)
-      if ask_yn "Start VPS SHARED BOT installation?"; then
-        run_install
-        exit 0
-      else
-        warn "Cancelled - back to the menu."
-        printf '\n'
-        menu_box
-      fi
-      ;;
-    0)
-      goodbye
-      exit 0
-      ;;
-    *)
-      warn "Press 1 to install or 0 to exit."
-      ;;
-  esac
-done
+sleep 3
+echo
+echo "${c_g}  ✔ KlyroCloud VPS Bot is installed${c_0}"
+echo "    Running as : $MODE"
+echo "    Folder     : $APP_DIR"
+echo "    Settings   : $ENV_FILE   (PREFIX, SERVER_NAME, HOST_NAME, ADMIN_IDS - then: klyrobot restart)"
+echo
+echo "    klyrobot status | logs | restart | stop | edit"
+echo
+echo "  In Discord, run  ${c_g}$(grep -E '^PREFIX=' "$ENV_FILE" | cut -d= -f2)help${c_0}  to see the commands."
+echo

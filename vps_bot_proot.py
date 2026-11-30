@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ExpelHost VPS Bot  -  made by ExpelHost
+Shared VPS Bot
 PROOT edition: runs INSIDE a Docker-container VPS (no docker / LXC / root-on-host needed)
 -------------------------------------
 * Every VPS is an Ubuntu 22.04 / 24.04 rootfs run with proot (fake root, no privileges needed).
@@ -9,6 +9,7 @@ PROOT edition: runs INSIDE a Docker-container VPS (no docker / LXC / root-on-hos
 * VPS processes survive bot restarts; the bot auto-starts VPS after the host/container restarts.
 """
 import asyncio, os, platform, re, secrets, shutil, signal, socket, sqlite3, subprocess, tarfile, time, urllib.request, uuid, logging
+from collections import deque
 from datetime import datetime, timedelta, timezone
 
 import discord
@@ -18,14 +19,17 @@ from dotenv import load_dotenv
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 PREFIX = os.getenv("PREFIX", "2")
-BRAND = os.getenv("BRAND", "ExpelHost")
-CREDIT = "ExpelHost"
+# SERVER_NAME = your hosting brand: shown on every card, in the help menu and as the hostname prefix of every VPS.
+# HOST_NAME   = the "Host:" line neofetch shows inside every VPS (kept separate from the server name).
+BRAND = (os.getenv("SERVER_NAME") or os.getenv("BRAND") or "KlyroCloud").strip()
+HOST_NAME = (os.getenv("HOST_NAME") or "KlyroCloud").strip()
+HOST_SLUG = re.sub(r"[^a-z0-9]", "", BRAND.lower()) or "vps"      # hostname prefix: klyrocloud-<user>-<id>
 LOGO = os.getenv("BRAND_LOGO_URL", "")
 BANNER = os.getenv("BRAND_BANNER_URL", "")
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 EXPIRY_DAYS = int(os.getenv("EXPIRY_DAYS", "30"))          # 0 = never expires
 PROOT = os.getenv("PROOT_BIN", "proot")
-LIVE_INTERVAL = max(3, int(os.getenv("LIVE_INTERVAL", "5")))   # seconds between live panel refreshes
+LIVE_INTERVAL = max(1, int(os.getenv("LIVE_INTERVAL", "1")))   # seconds between live panel refreshes
 DEFAULT_LIMIT = int(os.getenv("DEFAULT_VPS_LIMIT", "3"))       # default max VPS per user (admins exempt)
 DISK_DIR = os.getenv("DISK_DIR", "/var/lib/vpsbot")
 DB_PATH = os.getenv("DB_PATH", "vpsbot.db")
@@ -82,7 +86,7 @@ try:  # remembers the DM control-panel message so its buttons keep working after
     db.execute("ALTER TABLE vps ADD COLUMN dm_msg INTEGER")
 except sqlite3.OperationalError:
     pass
-try:  # container hostname: expelhost-<username>-<id>
+try:  # container hostname: <servername>-<username>-<id>
     db.execute("ALTER TABLE vps ADD COLUMN hostname TEXT")
 except sqlite3.OperationalError:
     pass
@@ -283,16 +287,60 @@ def hostname_of(v):
         h = v["hostname"]
     except (KeyError, IndexError):
         h = None
-    return h or f"expelhost-{v['id']}"
+    return h or f"{HOST_SLUG}-{v['id']}"
 
 
 def make_hostname(name, vid):
     u = re.sub(r"[^a-z0-9]", "", (name or "").lower())[:20] or "user"
-    return f"expelhost-{u}-{vid}"
+    return f"{HOST_SLUG}-{u}-{vid}"
 
 
-IDENT_BEGIN = "# >>> expelhost identity >>>"
-IDENT_END = "# <<< expelhost identity <<<"
+IDENT_BEGIN = "# >>> vps identity >>>"
+IDENT_END = "# <<< vps identity <<<"
+OLD_IDENT = ("# >>> expelhost identity >>>", "# <<< expelhost identity <<<")
+OLD_IDENT2 = ("# >>> jazzspain identity >>>", "# <<< jazzspain identity <<<")   # removed automatically on upgrade
+
+
+NEOFETCH_CONF = r"""# klyrocloud-managed
+print_info() {
+    info title
+    info underline
+
+    info "OS" distro
+    prin "Host" "@HOST@"
+    info "Kernel" kernel
+    info "Uptime" uptime
+    info "Packages" packages
+    info "Shell" shell
+    info "Terminal" term
+    info "CPU" cpu
+    info "GPU" gpu
+    info "Memory" memory
+
+    info cols
+}
+"""
+
+
+def _neofetch_sync(r):
+    """neofetch/fastfetch would show the real hypervisor (KVM/QEMU) as 'Host' - show the brand instead."""
+    d = f"{r}/root/.config/neofetch"
+    f = f"{d}/config.conf"
+    try:
+        if os.path.exists(f) and "klyrocloud-managed" not in open(f, errors="replace").read():
+            return                                   # the user made their own config: leave it alone
+        os.makedirs(d, exist_ok=True)
+        open(f, "w").write(NEOFETCH_CONF.replace("@HOST@", HOST_NAME.replace('"', "")))
+    except OSError:
+        pass
+    try:
+        ff = f"{r}/root/.config/fastfetch/config.jsonc"
+        if not os.path.exists(ff) or "klyrocloud-managed" in open(ff, errors="replace").read():
+            os.makedirs(f"{r}/root/.config/fastfetch", exist_ok=True)
+            open(ff, "w").write('// klyrocloud-managed\n{\n  "modules": ["title", "separator", "os", {"type": "custom", "key": "Host", "format": "' + HOST_NAME.replace('"', "") + '"}, '
+                                '"kernel", "uptime", "packages", "shell", "terminal", "cpu", "gpu", "memory"]\n}\n')
+    except OSError:
+        pass
 
 
 def _identity_sync(v):
@@ -315,8 +363,10 @@ def _identity_sync(v):
         txt = open(rc, errors="replace").read()
     except OSError:
         txt = ""
-    txt = re.sub(re.escape(IDENT_BEGIN) + r".*?" + re.escape(IDENT_END) + r"\n?", "", txt, flags=re.S)
+    for b_, e_ in ((IDENT_BEGIN, IDENT_END), OLD_IDENT, OLD_IDENT2):
+        txt = re.sub(re.escape(b_) + r".*?" + re.escape(e_) + r"\n?", "", txt, flags=re.S)
     open(rc, "w").write(txt.rstrip("\n") + "\n" + block)
+    _neofetch_sync(r)
 
 
 def _heal_dpkg_sync(v):
@@ -398,27 +448,29 @@ heal() {
   fi
 }
 heal
-APT="apt-get -y -qq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o APT::Install-Recommends=false"
+APT="apt-get -y -qq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o APT::Install-Recommends=false -o Acquire::Languages=none -o Acquire::Retries=3"
+PKGS="ca-certificates curl wget sudo nano git tmux procps iputils-ping net-tools bsdutils"
 {
   heal
   apt-get update -qq || apt-get update -qq
-  $APT install apt-utils || true
-  dpkg --configure -a || true
-  $APT -f install || true
-  # install one by one so a single broken postinst can't take everything down with it
-  for p in ca-certificates curl wget sudo nano git tmux procps iputils-ping net-tools bsdutils; do
+  # fast path: everything in ONE apt run (one dependency solve, one dpkg pass)
+  if ! $APT install $PKGS; then
+    # slow path: something broke - repair and install one by one so a single bad package can't take the rest down
     heal
-    if ! $APT install $p; then
+    dpkg --configure -a || true
+    $APT -f install || true
+    for p in $PKGS; do
       heal
-      dpkg --configure -a || true
-      $APT -f install || true
-      $APT install $p || echo "SETUP_FAILED:$p"
-    fi
-  done
+      if ! $APT install $p; then
+        heal
+        dpkg --configure -a || true
+        $APT -f install || true
+        $APT install $p || echo "SETUP_FAILED:$p"
+      fi
+    done
+  fi
   heal
-  dpkg --configure -a || true
 } >>"$LOG" 2>&1
-command -v curl >/dev/null 2>&1 && { curl -sSf https://sshx.io/get | sh >/dev/null 2>&1 || true; }
 grep -h '^SETUP_FAILED:' "$LOG" >&2
 exit 0
 """
@@ -535,7 +587,12 @@ async def provision(v, progress, fresh=True):
     ex("UPDATE vps SET mode='proot' WHERE id=?", v["id"])
     v = get_vps(v["id"])
     await progress("⚙️ Installing packages & SSHX (can take a few minutes under proot)…")
+    sshx_t = asyncio.create_task(asyncio.to_thread(_ensure_sshx_sync, v))        # SSHX copied from the host cache while apt runs
     rc, _, e = await run(*proot_cmd(v, "/bin/bash", "-c", SETUP_SH, kill_on_exit=True), timeout=1500, env=penv(v))
+    try:
+        await sshx_t
+    except Exception:
+        log.warning("sshx pre-install failed (it will be retried on first use)", exc_info=True)
     await start_vps(v)
     return await asyncio.to_thread(_setup_warning, v, rc, e)
 
@@ -548,6 +605,7 @@ async def lifecycle(v, action):
             ex("UPDATE vps SET up=0 WHERE id=?", v["id"])
         if action in ("start", "restart"):
             await start_vps(v)
+        poke()
         return True, ""
     except Exception as e:
         return False, str(e)
@@ -564,10 +622,30 @@ def sem():
     return _sem
 
 
+_INFO_BUSY = set()
+
+
+async def _info_refresh(v):
+    try:
+        async with sem():
+            d = await _info(v)
+        INFO_CACHE[v["id"]] = (time.time(), d)
+    except Exception:
+        log.debug("info refresh failed", exc_info=True)
+    finally:
+        _INFO_BUSY.discard(v["id"])
+
+
 async def info(v):
+    """Cached VPS stats. Stale data is returned instantly while a refresh runs in the background,
+    so the live panel can redraw on a steady 1-second beat (the uptime timer is computed fresh on every draw)."""
     c = INFO_CACHE.get(v["id"])
-    if c and time.time() - c[0] < 2:
-        return c[1]
+    if c:
+        if time.time() - c[0] >= 2 and v["id"] not in _INFO_BUSY:
+            _INFO_BUSY.add(v["id"])
+            asyncio.create_task(_info_refresh(v))
+        if time.time() - c[0] < 15:
+            return c[1]
     async with sem():
         d = await _info(v)
     INFO_CACHE[v["id"]] = (time.time(), d)
@@ -838,25 +916,266 @@ async def console_link(v):
     return {"url": url, "user": user, "pw": pw, "via": via}
 
 
-# ───────────────────────────── formatting ─────────────────────────────
+
+# ───────────────────────────── animated GIF assets ─────────────────────────────
+# Generated once with Pillow into ./assets (set ASSET_DIR to move it). Drop your own banner.gif / online.gif ...
+# into that folder and the bot uses yours instead. No Pillow? The bot still works, just without the GIFs.
+ASSET_DIR = os.getenv("ASSET_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets"))
+GIF_NAMES = ("banner", "online", "offline", "missing", "loading", "success")
+FONT_CANDIDATES = [os.getenv("BRAND_FONT", ""),
+                   "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+                   "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                   "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf", "/Library/Fonts/Arial Bold.ttf", "C:\\Windows\\Fonts\\arialbd.ttf"]
+
+
+def gif_path(name):
+    return os.path.join(ASSET_DIR, f"{name}.gif")
+
+
+def gif_exists(name):
+    return os.path.isfile(gif_path(name))
+
+
+def gif_file(name):
+    """A fresh discord.File for assets/<name>.gif (or None when the GIF doesn't exist)."""
+    return discord.File(gif_path(name), filename=f"{name}.gif") if gif_exists(name) else None
+
+
+def _make_assets():
+    if all(gif_exists(n) for n in GIF_NAMES):
+        return
+    try:
+        from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+    except ImportError:
+        log.warning("Pillow is not installed -> animated GIFs are off. Run: pip install pillow")
+        return
+    import math
+    os.makedirs(ASSET_DIR, exist_ok=True)
+    RS = getattr(Image, "Resampling", Image)
+    BG, LIME_C, RED_C, GRAY_C, PALE = (10, 10, 10), (198, 255, 59), (255, 71, 87), (140, 146, 158), (248, 255, 205)
+
+    def mix(a, b, t):
+        t = min(max(t, 0.0), 1.0)
+        return tuple(int(a[k] + (b[k] - a[k]) * t) for k in range(3))
+
+    def font(size):
+        for p in FONT_CANDIDATES:
+            if p and os.path.isfile(p):
+                try:
+                    return ImageFont.truetype(p, size)
+                except Exception:
+                    pass
+        try:
+            return ImageFont.load_default(size)        # Pillow >= 10.1 ships a scalable font
+        except TypeError:
+            return None
+
+    def text_mask(txt, size, tracking=0):
+        fnt = font(size)
+        if fnt is None:                                # very old Pillow: scale the tiny bitmap font up
+            base = Image.new("L", (len(txt) * 8 + 4, 14), 0)
+            ImageDraw.Draw(base).text((2, 0), txt, fill=255)
+            k = size / 11.0
+            m = base.resize((int(base.width * k), int(base.height * k)), RS.BICUBIC)
+        else:
+            widths = [fnt.getlength(c) for c in txt]
+            m = Image.new("L", (int(sum(widths) + tracking * len(txt)) + 8, int(size * 1.6)), 0)
+            d, x = ImageDraw.Draw(m), 4
+            for c, cw in zip(txt, widths):
+                d.text((x, 2), c, font=fnt, fill=255)
+                x += cw + tracking
+        return m.crop(m.getbbox() or (0, 0, 1, 1))
+
+    def save(frames, name, ms):
+        frames[0].save(gif_path(name), save_all=True, append_images=frames[1:], duration=ms, loop=0, disposal=1)
+
+    # ---------- 128x128 status tiles ----------
+    def server_icon(d, c, S, col, k, on=True):
+        w, h, gap = 42 * S, 15 * S, 5 * S
+        for row in range(2):
+            y0 = c - h - gap // 2 + row * (h + gap)
+            d.rounded_rectangle([c - w // 2, y0, c + w // 2, y0 + h], radius=3 * S, fill=mix(BG, col, 0.12), outline=col, width=int(1.7 * S))
+            for n in range(3):
+                lit = on and ((k // 2 + row + n) % 3 == 0)
+                lx, ly, r = c - w // 2 + (8 + n * 7) * S, y0 + h // 2, 2 * S
+                d.ellipse([lx - r, ly - r, lx + r, ly + r], fill=col if lit else mix(BG, col, 0.22))
+            d.line([c + w // 2 - 17 * S, y0 + h // 2, c + w // 2 - 6 * S, y0 + h // 2], fill=mix(BG, col, 0.55), width=int(1.5 * S))
+
+    def tile(name, kind, col, n, ms):
+        S, W = 3, 128 * 3
+        c, frames = W // 2, []
+        for k in range(n):
+            t = k / n
+            im = Image.new("RGB", (W, W), BG)
+            d = ImageDraw.Draw(im)
+            if kind == "online":                       # radar pulses + blinking server
+                for j in range(3):
+                    tt = (t + j / 3) % 1
+                    r = (22 + 38 * tt) * S
+                    d.ellipse([c - r, c - r, c + r, c + r], outline=mix(BG, col, (1 - tt) * 0.9), width=int(2.2 * S))
+                server_icon(d, c, S, col, k)
+            else:                                      # slow breathing ring
+                br = 0.5 + 0.5 * math.sin(t * 2 * math.pi)
+                r = (44 + 3 * br) * S
+                d.ellipse([c - r, c - r, c + r, c + r], outline=mix(BG, col, 0.25 + 0.5 * br), width=int(2.4 * S))
+                if kind == "offline":                  # power symbol
+                    rr = 17 * S
+                    d.arc([c - rr, c - rr, c + rr, c + rr], start=-65, end=245, fill=col, width=int(4 * S))
+                    d.line([c, c - 24 * S, c, c - 4 * S], fill=col, width=int(4 * S))
+                    for px, py in ((c, c - 24 * S), (c, c - 4 * S)):
+                        d.ellipse([px - 2 * S, py - 2 * S, px + 2 * S, py + 2 * S], fill=col)
+                else:                                  # missing: warning triangle
+                    d.polygon([(c, c - 24 * S), (c + 27 * S, c + 20 * S), (c - 27 * S, c + 20 * S)], outline=col, width=int(3.5 * S))
+                    d.line([c, c - 8 * S, c, c + 6 * S], fill=col, width=int(4 * S))
+                    d.ellipse([c - 2.4 * S, c + 11 * S, c + 2.4 * S, c + 16 * S], fill=col)
+            frames.append(im.resize((128, 128), RS.LANCZOS))
+        save(frames, name, ms)
+
+    def loader():
+        S, W, N = 3, 128 * 3, 12
+        c, frames = W // 2, []
+        for k in range(N):
+            im = Image.new("RGB", (W, W), BG)
+            d = ImageDraw.Draw(im)
+            for n in range(12):
+                a = 1 - ((k - n) % 12) / 12.0
+                ang = 2 * math.pi * n / 12 - math.pi / 2
+                x, y, r = c + 38 * S * math.cos(ang), c + 38 * S * math.sin(ang), (2.4 + 3.6 * a) * S
+                d.ellipse([x - r, y - r, x + r, y + r], fill=mix(BG, LIME_C, 0.1 + 0.9 * a ** 1.4))
+            frames.append(im.resize((128, 128), RS.LANCZOS))
+        save(frames, "loading", 70)
+
+    def success():
+        S, W, N = 3, 128 * 3, 34
+        c, frames, dur = W // 2, [], []
+        pts = [(-20 * S, 2 * S), (-7 * S, 15 * S), (22 * S, -14 * S)]
+        seg = [math.dist(pts[0], pts[1]), math.dist(pts[1], pts[2])]
+        for k in range(N):
+            im = Image.new("RGB", (W, W), BG)
+            d = ImageDraw.Draw(im)
+            ring = min(1.0, k / 12)
+            r = 40 * S
+            if ring > 0:
+                d.arc([c - r, c - r, c + r, c + r], start=-90, end=-90 + 360 * ring, fill=LIME_C, width=int(4 * S))
+            chk = min(1.0, max(0.0, (k - 9) / 10))
+            if chk > 0:
+                run, last = chk * sum(seg), pts[0]
+                for a, b, ln in ((pts[0], pts[1], seg[0]), (pts[1], pts[2], seg[1])):
+                    take = min(run, ln)
+                    if take <= 0:
+                        break
+                    end = (a[0] + (b[0] - a[0]) * take / ln, a[1] + (b[1] - a[1]) * take / ln)
+                    d.line([(c + a[0], c + a[1]), (c + end[0], c + end[1])], fill=LIME_C, width=int(6 * S))
+                    for px, py in ((a[0], a[1]), end):
+                        d.ellipse([c + px - 3 * S, c + py - 3 * S, c + px + 3 * S, c + py + 3 * S], fill=LIME_C)
+                    run -= take
+            if k >= 20:
+                tt = (k - 20) / 13
+                rr = (40 + 14 * tt) * S
+                d.ellipse([c - rr, c - rr, c + rr, c + rr], outline=mix(BG, LIME_C, (1 - tt) * 0.7), width=int(2 * S))
+            frames.append(im.resize((128, 128), RS.LANCZOS))
+            dur.append(900 if k == N - 1 else 45)
+        save(frames, "success", dur)
+
+    # ---------- 720x180 animated brand banner ----------
+    def banner():
+        W, H, N = 720, 180, 30
+        word = text_mask(BRAND.upper(), 78, 11)
+        sub = text_mask("VPS   •   CLOUD   •   HOSTING", 19, 5)
+        pill = text_mask("ONLINE", 15, 3)
+        x0, y0 = (W - word.width) // 2, 36
+        full = Image.new("L", (W, H), 0)
+        full.paste(word, (x0, y0))
+        glow = full.filter(ImageFilter.GaussianBlur(11))
+        sx = (W - sub.width) // 2
+        frames = []
+        for k in range(N):
+            t = k / N
+            im = Image.new("RGB", (W, H), BG)
+            d = ImageDraw.Draw(im)
+            bx = int(-120 + t * (W + 240))                      # scan beam with trailing glow
+            for j in range(110):
+                a = (1 - j / 110) ** 2 * 0.2
+                d.line([bx - j, 0, bx - j, H], fill=mix(BG, LIME_C, a))
+            off = int(t * 30)                                    # drifting grid
+            for x in range(-30 + off, W, 30):
+                d.line([x, 0, x, H], fill=(20, 24, 14))
+            for y in range(0, H, 30):
+                d.line([0, y, W, y], fill=(20, 24, 14))
+            pulse = 0.5 + 0.5 * math.sin(t * 2 * math.pi)
+            im.paste(LIME_C, mask=glow.point(lambda v, p=pulse: int(v * (0.22 + 0.18 * p))))
+            im.paste(LIME_C, mask=full)
+            hl = Image.new("L", (W, H), 0)                       # shimmer sweep over the wordmark
+            hx = int(-160 + t * (W + 320))
+            ImageDraw.Draw(hl).polygon([(hx, 0), (hx + 70, 0), (hx + 30, H), (hx - 40, H)], fill=255)
+            hl = hl.filter(ImageFilter.GaussianBlur(12))
+            im.paste(PALE, mask=ImageChops.multiply(full, hl))
+            im.paste(GRAY_C, (sx, 128), sub)                     # subtitle + blinking cursor
+            if k % 10 < 6:
+                d.rectangle([sx + sub.width + 8, 128, sx + sub.width + 12, 128 + sub.height], fill=LIME_C)
+            for cx, cy, dx, dy in ((14, 14, 1, 1), (W - 14, 14, -1, 1), (14, H - 14, 1, -1), (W - 14, H - 14, -1, -1)):
+                d.line([cx, cy, cx + 22 * dx, cy], fill=LIME_C, width=2)
+                d.line([cx, cy, cx, cy + 22 * dy], fill=LIME_C, width=2)
+            dot = mix(BG, LIME_C, 0.35 + 0.65 * pulse)           # ONLINE pill, top-right
+            px = W - 52 - pill.width
+            d.ellipse([px - 17, 26, px - 8, 35], fill=dot)
+            im.paste(mix(BG, LIME_C, 0.9), (px, 24), pill)
+            frames.append(im.quantize(colors=64, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE) if hasattr(Image, "Quantize") else im)
+        save(frames, "banner", 70)
+
+    for name, fn in (("banner", banner), ("online", lambda: tile("online", "online", LIME_C, 24, 60)),
+                     ("offline", lambda: tile("offline", "offline", RED_C, 30, 80)),
+                     ("missing", lambda: tile("missing", "missing", GRAY_C, 30, 80)),
+                     ("loading", loader), ("success", success)):
+        if not gif_exists(name):
+            try:
+                fn()
+                log.info("generated assets/%s.gif", name)
+            except Exception:
+                log.exception("could not generate %s.gif", name)
+
+
+# ───────────────────────────── theme & formatting ─────────────────────────────
+LIME, LIME2, RED, AMBER, GRAY = 0xC6FF3B, 0xA6E22E, 0xFF4757, 0xFFB84D, 0x6B7280
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SPARK = "▁▂▃▄▅▆▇█"
+PART = " ▏▎▍▌▋▊▉"
+ECG = "▁▁▁▂▃▅▇█▅▂▁▁▁▂▃▂▁▁▁▁"
+OS_NAME = {b: a for a, b in OS_OPTIONS}
 
 
 def bar(p, n=12, frame=None):
-    f = round(min(max(p, 0), 100) / 100 * n)
-    cells = ["█"] * f + ["░"] * (n - f)
-    if frame is not None and f > 1:          # moving shimmer = animated bar
-        cells[frame % f] = "▓"
-    return "[" + "".join(cells) + "]"
+    """Clean segmented progress bar: ▰▰▰▰▱▱▱▱ (same width in every font, no ragged edge)."""
+    p = float(p)
+    p = 0.0 if p != p else min(max(p, 0.0), 100.0)
+    full = int(round(p / 100 * n))
+    if p > 0 and full == 0:
+        full = 1
+    return "▰" * full + "▱" * (n - full)
 
 
-def spark(vals):
-    return "".join(SPARK[min(7, int(x / 100 * 7.99))] for x in vals) or "▁"
+def spark(vals, hi=100.0, n=16):
+    vals = list(vals)[-n:]
+    hi = max(hi, max(vals, default=0), 1e-9)
+    return "".join(SPARK[min(7, int(x / hi * 7.999))] for x in vals) or "▁"
+
+
+def heartbeat(frame, width=20, alive=True):
+    """Scrolling ECG line - the 'pulse' of a running VPS."""
+    if not alive:
+        return "▁" * width
+    k = (frame * 3) % len(ECG)
+    return (ECG * 3)[k:k + width]
 
 
 def ms(x, dec=0):
-    return "—" if x is None else f"{x:.{dec}f} ms"
+    return "—" if x is None or x != x or x == float("inf") else f"{x:.{dec}f} ms"
+
+
+def ws_ms():
+    """Gateway latency in ms, or None while reconnecting (discord.py reports nan / inf then)."""
+    l = bot.latency
+    return l * 1000 if l == l and l != float("inf") else None
 
 
 def dur(sec):
@@ -865,6 +1184,14 @@ def dur(sec):
     h, r = divmod(r, 3600)
     m, s = divmod(r, 60)
     return f"{d}d {h}h {m}m {s}s" if d else f"{h}h {m}m {s}s" if h else f"{m}m {s}s"
+
+
+def dur_short(sec):
+    sec = int(sec)
+    d, r = divmod(sec, 86400)
+    h, r = divmod(r, 3600)
+    m, s = divmod(r, 60)
+    return f"{d}d {h}h" if d else f"{h}h {m}m" if h else f"{m}m {s}s"
 
 
 def expired(v):
@@ -880,66 +1207,232 @@ def fmt_exp(v):
     return f"in {delta.days}d {delta.seconds // 3600}h" if delta.days else f"in {delta.seconds // 3600}h {delta.seconds % 3600 // 60}m"
 
 
+def epoch(iso):
+    return int(datetime.fromisoformat(iso).replace(tzinfo=timezone.utc).timestamp())
+
+
+def exp_rel(v):
+    """Discord relative timestamp - counts down live on the viewer's screen, no edits needed."""
+    if not v["expires"]:
+        return "`Never`"
+    if datetime.fromisoformat(v["expires"]) < now():
+        return "`Expired`"
+    return f"<t:{epoch(v['expires'])}:R>"
+
+
 def footer_text():
-    return "Powered by ExpelHost" if BRAND == CREDIT else f"{BRAND} • Made by {CREDIT}"
+    return f"{BRAND} • Cloud VPS • {PREFIX}help"
 
 
-async def build_panel(v, frame=None):
-    i = await info(v)
-    st = i["state"]
-    live = frame is not None
-    f = frame or 0
-    color = {"running": (0x2ECC71, 0x1FA85A)[f % 2], "missing": 0x95A5A6}.get(st, 0xE74C3C)
-    e = discord.Embed(title=f"{SPIN[f % len(SPIN)] if live else '⚙️'} {BRAND} VPS Panel (Secure)", color=color)
-    status = {"running": "🟢 Running", "missing": "⚠️ Container missing"}.get(st, "🔴 Stopped")
-    up = "—"
-    if st == "running":
-        try:
-            t = datetime.strptime(i["started"][:19], "%Y-%m-%dT%H:%M:%S")
-            up = f"{dur((now() - t).total_seconds())} ago"
-        except ValueError:
-            pass
-    desc = ""
-    if live:
-        desc += f"{'🔴' if f % 2 == 0 else '⚫'} **LIVE** • updates every {LIVE_INTERVAL}s\n\n"
-    desc += (f"**VPS No:** `{vps_number(v)}` | **ID:** `{v['id']}`\n"
-             f"**Hostname:** `{hostname_of(v)}`\n"
-             f"**OS:** `{dict((b, a) for a, b in OS_OPTIONS).get(v['image'], v['image'])}`\n\n"
-             f"**Status:** {status}\n**Uptime:** `{up}`\n**Expires:** `{fmt_exp(v)}`\n\n")
-    if st == "running":
-        cpu = min(100.0, i["cpu"] / max(v["cpu"], 1))
-        h = HIST.setdefault(v["id"], __import__("collections").deque(maxlen=16))
-        h.append(cpu)
-        lvl = "Normal" if cpu < 60 else "High" if cpu < 85 else "Critical"
-        ram_t = v["ram"] * 1024
-        rp = i["ram"] / ram_t * 100 if ram_t else 0
-        du = i["disk"]
-        dp = (du / v["disk"] * 100) if (du is not None and v["disk"]) else 0
-        kind = "soft quota"
-        disk_line = (f"💽 **Disk ({kind}):** {du:.1f} GB / {v['disk']} GB\n{bar(dp, 12, frame)} {dp:.1f}%\n" if du is not None
-                     else f"💽 **Disk ({kind}):** — / {v['disk']} GB\n")
-        net = f"🌐 **Network:** ↓ `{i['net'][0]}` • ↑ `{i['net'][1]}`\n" if i.get("net") else ""
-        desc += (f"📊 **Live Stats:**\n🖥️ **CPU:** {lvl} {bar(cpu, 12, frame)} {cpu:.2f}%\n"
-                 f"`{spark(h)}` CPU history\n"
-                 f"🧠 **RAM:** {i['ram']:.2f} MB / {ram_t} MB\n{bar(rp, 12, frame)} {rp:.1f}%\n" + disk_line + net +
-                 f"📡 **Ping:** Bot `{ms(bot.latency * 1000)}` • Node `{ms(i['node_ms'])}` • VPS→Internet `{ms(i['ping'], 1)}`\n")
-    else:
-        desc += (f"📊 **Spec:** {v['ram']} GB RAM (shared) • {v['cpu']} CPU (shared) • {v['disk']} GB disk\n"
-                 f"📡 **Node ping:** `{ms(i.get('node_ms'))}`\n")
-    desc += f"🔒 **Purge Protection:** {'🔐 Enabled' if v['purge'] else '🔓 Disabled'}"
-    e.description = desc
-    if LOGO:
-        e.set_thumbnail(url=LOGO)
-    if BANNER:
-        e.set_image(url=BANNER)
+def brand(e):
+    e.set_author(name=f"{BRAND}  •  VPS", icon_url=LOGO or None)
     e.set_footer(text=footer_text())
     e.timestamp = discord.utils.utcnow()
     return e
 
 
-# ───────────────────────── fleet stats + dashboard ─────────────────────────
-FLEET = {"total": 0, "cap": 0, "running": 0, "nodes": []}
+def card(kind, title, text="", chrome=True):
+    color = {"ok": LIME, "err": RED, "warn": AMBER, "info": LIME}[kind]
+    icon = {"ok": "✅", "err": "❌", "warn": "⚠️", "info": "◈"}[kind]
+    e = discord.Embed(title=f"{icon}  {title}" if title else None, description=text or None, color=color)
+    return brand(e) if chrome else e
+
+
+def good(title, text="", **k):
+    return card("ok", title, text, **k)
+
+
+def bad(title, text="", **k):
+    return card("err", title, text, **k)
+
+
+def caution(title, text="", **k):
+    return card("warn", title, text, **k)
+
+
+def note(title, text="", **k):
+    return card("info", title, text, **k)
+
+
+def with_gif(e, name, slot="thumbnail"):
+    """Point an embed at assets/<name>.gif. Returns the kwargs to pass to send() (empty when there is no GIF)."""
+    f = gif_file(name)
+    if not f:
+        return {}
+    (e.set_thumbnail if slot == "thumbnail" else e.set_image)(url=f"attachment://{name}.gif")
+    return {"file": f}
+
+
+def edit_gif(e, name=None, slot="thumbnail"):
+    """kwargs for message.edit(): swap the attached GIF (or drop it when name is None)."""
+    f = gif_file(name) if name else None
+    if not f:
+        return {"attachments": []}
+    (e.set_thumbnail if slot == "thumbnail" else e.set_image)(url=f"attachment://{name}.gif")
+    return {"attachments": [f]}
+
+
+# ───────────────────────────── host stats (real numbers) ─────────────────────────────
+def host_uptime():
+    try:
+        return float(open("/proc/uptime").read().split()[0])
+    except OSError:
+        return None
+
+
+def host_load():
+    try:
+        return os.getloadavg()
+    except OSError:
+        return None
+
+
+_CPU_PREV = [None]
+
+
+def host_cpu():
+    """Whole-machine CPU % since the previous call (from /proc/stat)."""
+    try:
+        p = [int(x) for x in open("/proc/stat").readline().split()[1:9]]
+        idle, tot = p[3] + p[4], sum(p)
+        prev, _CPU_PREV[0] = _CPU_PREV[0], (idle, tot)
+        if prev and tot > prev[1]:
+            return max(0.0, min(100.0, (1 - (idle - prev[0]) / (tot - prev[1])) * 100))
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def host_mem():
+    """(used_gb, total_gb) - honours a container memory limit when there is one."""
+    try:
+        m = {}
+        for line in open("/proc/meminfo"):
+            k, _, rest = line.partition(":")
+            m[k] = int(rest.split()[0]) * 1024
+        tot, used = m["MemTotal"], m["MemTotal"] - m.get("MemAvailable", m.get("MemFree", 0))
+        try:
+            lim = open("/sys/fs/cgroup/memory.max").read().strip()
+            if lim.isdigit() and int(lim) < tot:
+                tot, used = int(lim), int(open("/sys/fs/cgroup/memory.current").read())
+        except (OSError, ValueError):
+            pass
+        return used / 1073741824, tot / 1073741824
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def host_disk():
+    try:
+        u = shutil.disk_usage(DISK_DIR)
+        return u.used / 1073741824, u.total / 1073741824
+    except OSError:
+        return None
+
+
+# ───────────────────────────── live VPS panel ─────────────────────────────
+PANEL_GIF = {}      # message id -> name of the status GIF currently attached to that panel
+
+
+async def build_panel(v, frame=None):
+    """Returns (embed, state_gif_name)."""
+    i = await info(v)
+    st = i["state"]
+    live = frame is not None
+    f = frame or 0
+    color = {"running": (LIME, LIME2)[f % 2], "missing": GRAY}.get(st, RED)
+    e = discord.Embed(color=color)
+    e.title = f"{SPIN[f % len(SPIN)] if live else '◈'}  VPS #{vps_number(v)}  •  {v['id']}"
+    badge = {"running": "🟢 **ONLINE**", "missing": "⚠️ **FILES MISSING**"}.get(st, "🔴 **OFFLINE**")
+    if live:
+        badge += f"　{'🔵' if f % 2 == 0 else '⚫'} **LIVE** `{LIVE_INTERVAL}s`"
+    up = "—"
+    ram_t = v["ram"] * 1024
+    if st == "running":
+        try:
+            t = datetime.strptime(i["started"][:19], "%Y-%m-%dT%H:%M:%S")
+            up = dur((now() - t).total_seconds())
+        except ValueError:
+            pass
+        cpu = min(100.0, i["cpu"] / max(v["cpu"], 1))
+        h = HIST.setdefault(v["id"], deque(maxlen=16))
+        h.append(cpu)
+        rp = i["ram"] / ram_t * 100 if ram_t else 0
+        du = i["disk"]
+        dp = (du / v["disk"] * 100) if (du is not None and v["disk"]) else None
+        lvl = "🟢 Normal" if cpu < 60 else "🟡 High" if cpu < 85 else "🔴 Critical"
+        rows = [f"CPU  {bar(cpu, 12, frame)} {cpu:5.1f}%", f"RAM  {bar(rp, 12, frame)} {rp:5.1f}%"]
+        if dp is not None:
+            rows.append(f"DISK {bar(dp, 12, frame)} {dp:5.1f}%")
+        rows += ["─" * 24, f"CPU▸ {spark(h)}", f"♥    {heartbeat(f)}"]
+        e.description = badge + "\n```\n" + "\n".join(rows) + "\n```"
+    else:
+        lvl = "—"
+        e.description = badge + "\n" + ("*Press* **▶ Start** *to boot this VPS.*" if st != "missing" else "*Press* **Reinstall** *to rebuild it.*")
+    e.add_field(name="🐧 System", value=f"`{OS_NAME.get(v['image'], v['image'])}`", inline=True)
+    e.add_field(name="🏷️ Hostname", value=f"`{hostname_of(v)}`", inline=True)
+    e.add_field(name="🖧 Node", value=f"`{(get_node(v['node_id']) or {'name': '?'})['name']}`", inline=True)
+    if st == "running":
+        e.add_field(name="🧠 Memory", value=f"`{i['ram']:.0f} / {ram_t} MB`", inline=True)
+        e.add_field(name="💽 Disk (soft)", value=f"`{i['disk']:.1f} / {v['disk']} GB`" if i["disk"] is not None else f"`— / {v['disk']} GB`", inline=True)
+        e.add_field(name="⚙️ CPU", value=f"`{v['cpu']} core{'s' if v['cpu'] != 1 else ''}` • {lvl}", inline=True)
+    else:
+        e.add_field(name="🧠 Memory", value=f"`{v['ram']} GB` shared", inline=True)
+        e.add_field(name="💽 Disk (soft)", value=f"`{v['disk']} GB`", inline=True)
+        e.add_field(name="⚙️ CPU", value=f"`{v['cpu']} core{'s' if v['cpu'] != 1 else ''}` shared", inline=True)
+    e.add_field(name="⏱️ Uptime", value=f"`{up}`", inline=True)
+    e.add_field(name="📅 Expires", value=exp_rel(v), inline=True)
+    e.add_field(name="🔒 Purge Guard", value="🔐 On" if v["purge"] else "🔓 Off", inline=True)
+    if st == "running":
+        e.add_field(name="📡 Latency", value=f"Bot `{ms(ws_ms())}` • Node `{ms(i['node_ms'])}` • VPS→Internet `{ms(i['ping'], 1)}`", inline=False)
+    else:
+        e.add_field(name="📡 Latency", value=f"Bot `{ms(ws_ms())}` • Node `{ms(i.get('node_ms'))}`", inline=False)
+    e.set_author(name=f"{BRAND}  •  VPS PANEL", icon_url=LOGO or None)
+    e.set_footer(text=footer_text())
+    e.timestamp = discord.utils.utcnow()
+    return e, {"running": "online", "missing": "missing"}.get(st, "offline")
+
+
+async def push_panel(msg, v, frame=None, view=None):
+    """Edit a panel message; swaps the animated status GIF (online / offline / missing) only when the state changed."""
+    e, key = await build_panel(v, frame)
+    kw = {} if view is None else {"view": view}
+    have, f = PANEL_GIF.get(msg.id), None
+    if gif_exists(key):
+        if have != key:
+            f = gif_file(key)
+            kw["attachments"] = [f]
+        e.set_thumbnail(url=f"attachment://{key}.gif")
+    try:
+        await msg.edit(embed=e, **kw)
+        if f:
+            PANEL_GIF[msg.id] = key
+    except discord.NotFound:
+        raise
+    except discord.HTTPException:
+        if not f:
+            raise
+        e.set_thumbnail(url=None)       # GIF swap was refused: still refresh the stats
+        kw.pop("attachments", None)
+        await msg.edit(embed=e, **kw)
+
+
+async def send_panel(dest, v, view):
+    e, key = await build_panel(v, 0)
+    kw = {}
+    if gif_exists(key):
+        e.set_thumbnail(url=f"attachment://{key}.gif")
+        kw["file"] = gif_file(key)
+    m = await dest.send(embed=e, view=view, **kw)
+    if kw:
+        PANEL_GIF[m.id] = key
+    return m
+
+
+# ───────────────────────── fleet stats + live dashboard ─────────────────────────
+FLEET = {"total": 0, "cap": 0, "running": 0, "expired": 0, "users": 0, "nodes": [], "cpu": None}
 TICK = 0
+H_RUN, H_CPU, H_WS = deque(maxlen=20), deque(maxlen=20), deque(maxlen=20)
 
 
 async def _node_probe(nd):
@@ -953,44 +1446,92 @@ async def _node_probe(nd):
 
 async def refresh_fleet():
     nodes = await asyncio.gather(*[_node_probe(n) for n in q("SELECT * FROM nodes")])
-    FLEET.update(total=q("SELECT COUNT(*) c FROM vps")[0]["c"], cap=sum(n["max_vps"] for n in q("SELECT * FROM nodes")),
-                 running=sum(n["running"] for n in nodes), nodes=list(nodes))
+    rows = q("SELECT owner, expires, purge FROM vps")
+    FLEET.update(total=len(rows), cap=sum(n["max_vps"] for n in q("SELECT * FROM nodes")),
+                 running=sum(n["running"] for n in nodes), expired=sum(1 for r in rows if expired(r)),
+                 users=len({r["owner"] for r in rows}), nodes=list(nodes))
 
 
-def host_info():
+def poke():
+    """Something changed (start/stop/create/delete): refresh the numbers + presence right now instead of waiting for the next tick."""
+    async def _go():
+        global PRES
+        try:
+            await refresh_fleet()
+            PRES = -1                       # next presence = the instances / online / expired line
+            await set_presence()
+        except Exception:
+            log.debug("poke failed", exc_info=True)
     try:
-        host = dur(float(open("/proc/uptime").read().split()[0]))
-    except OSError:
-        host = "n/a"
-    try:
-        load = " / ".join(f"{x:.2f}" for x in os.getloadavg())
-    except OSError:
-        load = "n/a"
-    return host, load
+        asyncio.get_running_loop().create_task(_go())
+    except RuntimeError:
+        pass
 
 
 def build_dashboard():
     f = TICK
-    host, load = host_info()
-    t, c, r = FLEET["total"], FLEET["cap"], FLEET["running"]
-    e = discord.Embed(title=f"{SPIN[f % len(SPIN)]} {BRAND} Live Dashboard", color=(0x5865F2, 0x7289DA)[f % 2])
-    e.description = (f"{'🔴' if f % 2 == 0 else '⚫'} **LIVE** • updates every 10s\n\n"
-                     f"🖥️ **VPS:** `{t}/{c}` {bar(t / c * 100 if c else 0, 14, f)}\n"
-                     f"🟢 **Running:** `{r}`  🔴 **Stopped:** `{max(t - r, 0)}`\n"
-                     f"👥 **Users:** `{q('SELECT COUNT(DISTINCT owner) c FROM vps')[0]['c']}`\n\n"
-                     f"📡 **Bot ping:** `{ms(bot.latency * 1000)}`\n"
-                     f"⏱️ **Bot uptime:** `{dur(time.time() - START_TIME)}`\n"
-                     f"🖧 **Host uptime:** `{host}`\n⚙️ **Load (1/5/15m):** `{load}`")
+    t, c, r, x = FLEET["total"], FLEET["cap"], FLEET["running"], FLEET["expired"]
+    free = max(c - t, 0)
+    e = discord.Embed(title=f"{SPIN[f % len(SPIN)]}  {BRAND} • Live Dashboard", color=(LIME, LIME2)[f % 2])
+    rows = [f"INSTANCES {bar(t / c * 100 if c else 0, 12, f)} {t}/{c}",
+            f"ONLINE    {bar(r / t * 100 if t else 0, 12, f)} {r}",
+            f"EXPIRED   {bar(x / t * 100 if t else 0, 12)} {x}"]
+    hc, hm, hd = FLEET.get("cpu"), host_mem(), host_disk()
+    if hc is not None:
+        rows.append(f"HOST CPU  {bar(hc, 12, f)} {hc:.0f}%")
+    if hm:
+        rows.append(f"HOST RAM  {bar(hm[0] / hm[1] * 100, 12, f)} {hm[0]:.1f}/{hm[1]:.1f}G")
+    if hd:
+        rows.append(f"HOST DISK {bar(hd[0] / hd[1] * 100, 12)} {hd[0]:.0f}/{hd[1]:.0f}G")
+    e.description = (f"{'🔴' if f % 2 == 0 else '⚫'} **LIVE** • updates every second\n```\n" + "\n".join(rows) + "\n```")
+    hu, ld = host_uptime(), host_load()
+    e.add_field(name="🟢 Active", value=f"`{r}` running", inline=True)
+    e.add_field(name="📦 Remaining", value=f"`{free}` free slots", inline=True)
+    e.add_field(name="👥 Users", value=f"`{FLEET['users']}`", inline=True)
+    e.add_field(name="⏱️ Bot uptime", value=f"`{dur(time.time() - START_TIME)}`\nsince <t:{int(START_TIME)}:R>", inline=True)
+    e.add_field(name="🖧 Host uptime", value=f"`{dur(hu)}`" if hu else "`n/a`", inline=True)
+    e.add_field(name="⚙️ Load 1/5/15", value=f"`{' / '.join(f'{x:.2f}' for x in ld)}`" if ld else "`n/a`", inline=True)
+    e.add_field(name="📈 Trends", value=(f"`{spark(H_RUN, max(max(H_RUN, default=1), 1))}` online VPS\n"
+                                          f"`{spark(H_CPU)}` host CPU\n`{spark(H_WS, 300)}` ping • now `{ms(ws_ms())}`"), inline=False)
     e.add_field(name="🖧 Nodes", value="\n".join(
-        f"{'🟢' if n['ok'] else '🔴'} **{n['name']}** • `{ms(n['ms'])}` • {n['used']}/{n['max']} VPS • {n['running']} running"
+        f"{'🟢' if n['ok'] else '🔴'} **{n['name']}** • `{ms(n['ms'])}` • `{bar(n['used'] / n['max'] * 100 if n['max'] else 0, 8)}` {n['used']}/{n['max']} • {n['running']} up"
         for n in FLEET["nodes"]) or "—", inline=False)
-    e.set_footer(text=footer_text())
-    e.timestamp = discord.utils.utcnow()
-    return e
+    if gif_exists("banner"):
+        e.set_image(url="attachment://banner.gif")
+    return brand(e)
 
 
-def simple(title, text, color=0x5865F2):
-    return discord.Embed(title=title, description=text, color=color)
+# ───────────────────────────── presence (what the bot "Watches") ─────────────────────────────
+PRES = -1                      # first presence shown = index 0 (instances | online | expired)
+_PRES_AT = [0.0]
+
+
+def presence_texts():
+    t, c, r, x = FLEET["total"], FLEET["cap"], FLEET["running"], FLEET["expired"]
+    hu, hc, hm = host_uptime(), FLEET.get("cpu"), host_mem()
+    texts = [f"{t}/{c} instances | ● {r} online | ○ {x} expired",
+             f"{max(c - t, 0)} VPS remaining | ● {r} active"]
+    texts.append(f"⏱ bot up {dur_short(time.time() - START_TIME)}" + (f" | host up {dur_short(hu)}" if hu else ""))
+    live = [f"📡 {ws_ms():.0f}ms"] if ws_ms() is not None else []
+    if hc is not None:
+        live.append(f"CPU {hc:.0f}%")
+    if hm:
+        live.append(f"RAM {hm[0] / hm[1] * 100:.0f}%")
+    texts.append(" | ".join(live))
+    texts.append(f"{PREFIX}help | {BRAND}")
+    return texts
+
+
+async def set_presence():
+    global PRES
+    if not bot.is_ready() or time.time() - _PRES_AT[0] < 4:      # stay far below Discord's presence rate limit
+        return
+    _PRES_AT[0] = time.time()
+    PRES += 1
+    texts = [presence_texts()[0], f"{PREFIX}help"]            # 1) instances | online | expired   2) <prefix>help
+    await bot.change_presence(status=discord.Status.online,
+                              activity=discord.Activity(type=discord.ActivityType.watching, name=texts[PRES % len(texts)][:120]))
+
 
 # ───────────────────────────── UI helpers ─────────────────────────────
 class Picker(discord.ui.View):
@@ -1005,12 +1546,13 @@ class Picker(discord.ui.View):
     async def interaction_check(self, i):
         if i.user.id == self.user_id:
             return True
-        await i.response.send_message("❌ This menu isn't for you.", ephemeral=True)
+        await i.response.send_message(embed=bad("Not your menu", "This menu belongs to someone else.", chrome=False), ephemeral=True)
         return False
 
     async def cb(self, i):
         self.value = self.sel.values[0]
-        await i.response.edit_message(content=f"✅ Selected: **{next(o.label for o in self.sel.options if o.value == self.value)}**", view=None)
+        label = next(o.label for o in self.sel.options if o.value == self.value)
+        await i.response.edit_message(content=None, embed=good("Selected", f"**{label}**", chrome=False), view=None)
         self.ev.set()
         self.stop()
 
@@ -1022,39 +1564,62 @@ class Picker(discord.ui.View):
         return self.value
 
 
+OS_DESC = {"ubuntu:22.04": "Stable and widely supported • Jammy Jellyfish", "ubuntu:24.04": "Newest packages • Noble Numbat"}
+OS_TAG = {"ubuntu:22.04": "Recommended for most apps", "ubuntu:24.04": "Latest release"}
+
+
 def os_options():
-    return [discord.SelectOption(label=a, value=b, emoji="🐧") for a, b in OS_OPTIONS]
+    return [discord.SelectOption(label=f"{a} LTS", value=b, emoji="🐧", description=OS_DESC.get(b)) for a, b in OS_OPTIONS]
 
 
 def confirm_options(yes):
-    return [discord.SelectOption(label=yes, value="yes", emoji="⚠️"), discord.SelectOption(label="Cancel", value="no", emoji="❌")]
+    return [discord.SelectOption(label=yes, value="yes", emoji="⚠️", description="This cannot be undone"),
+            discord.SelectOption(label="Cancel", value="no", emoji="❌", description="Keep everything as it is")]
 
 
-async def pick_node(ctx):
+def setup_card(title, text, spec):
+    """One clean 'new VPS' card: the plan on top, the current question below."""
+    owner, ram, cpu, disk, days = spec
+    e = discord.Embed(title=title, description=text, color=LIME)
+    e.add_field(name="Owner", value=owner.mention, inline=True)
+    e.add_field(name="Plan", value=f"`{ram} GB` RAM\n`{cpu}` vCPU\n`{disk} GB` SSD", inline=True)
+    e.add_field(name="Duration", value=f"`{days} days`" if days else "`No expiry`", inline=True)
+    e.set_footer(text=f"New VPS setup  |  {BRAND}")
+    return e
+
+
+async def pick_node(ctx, spec=None):
     opts = []
     for n in q("SELECT * FROM nodes"):
         used = q("SELECT COUNT(*) c FROM vps WHERE node_id=?", n["id"])[0]["c"]
         if used < n["max_vps"]:
-            opts.append(discord.SelectOption(label=f"{n['name']} ({used}/{n['max_vps']})", value=str(n["id"]), emoji="🖧"))
+            opts.append(discord.SelectOption(label=f"{n['name']} • {used}/{n['max_vps']} used", value=str(n["id"]), emoji="📡",
+                                             description=f"{n['max_vps'] - used} slots free"))
     if not opts:
-        await ctx.send(embed=simple("❌ No capacity", "All nodes are full.", 0xE74C3C))
+        await ctx.send(embed=bad("No capacity", "All nodes are full. Raise the limit with the slot command or free a slot."))
         return None
     if len(opts) == 1:
         return int(opts[0].value)
-    pv = Picker(ctx.author.id, "Select node", opts)
-    m = await ctx.send("🖧 **Which node?**", view=pv)
+    pv = Picker(ctx.author.id, "Choose a node", opts)
+    m = await ctx.send(embed=setup_card("Where should it run?", "Select the node that will host this VPS.", spec) if spec
+                       else note("Choose a node", "Where should this VPS run?", chrome=False), view=pv)
     val = await pv.wait_value()
-    if val is None:
+    try:
         await m.delete()
+    except discord.HTTPException:
+        pass
     return int(val) if val else None
 
 
-async def pick_os(ctx):
-    pv = Picker(ctx.author.id, "Select operating system", os_options())
-    m = await ctx.send("🐧 **Which OS?**", view=pv)
+async def pick_os(ctx, spec=None):
+    pv = Picker(ctx.author.id, "Choose a system", os_options())
+    m = await ctx.send(embed=setup_card("Pick a system image", "Choose the Ubuntu release this VPS will boot with.\nIt installs in a few minutes after you choose.", spec) if spec
+                       else note("Choose a system", "Pick the Ubuntu release for this VPS.", chrome=False), view=pv)
     val = await pv.wait_value()
-    if val is None:
+    try:
         await m.delete()
+    except discord.HTTPException:
+        pass
     return val
 
 
@@ -1067,17 +1632,72 @@ def user_count(uid):
     return q("SELECT COUNT(*) c FROM vps WHERE owner=?", uid)[0]["c"]
 
 
+class Progress:
+    """Animated 'working' card: spinner + step bar + elapsed timer that keeps ticking while a long job runs."""
+    def __init__(self, title, steps):
+        self.title, self.steps, self.step, self.text = title, steps, 0, "Starting…"
+        self.t0, self.frame, self.msg, self.task, self.gif = time.time(), 0, None, None, False
+
+    def embed(self):
+        e = discord.Embed(title=f"{SPIN[self.frame % len(SPIN)]}  {self.title}", color=(LIME, LIME2)[self.frame % 2])
+        pct = (self.step - 0.5) / self.steps * 100 if self.step else 0
+        el = int(time.time() - self.t0)
+        e.description = (f"**{self.text}**\n```\n{bar(pct, 20, self.frame)}  step {self.step}/{self.steps}\n```"
+                         f"⏱️ Elapsed `{el // 60:02d}:{el % 60:02d}`")
+        if self.gif:
+            e.set_thumbnail(url="attachment://loading.gif")
+        return brand(e)
+
+    async def start(self, send):
+        self.gif = gif_exists("loading")
+        e = self.embed()
+        self.msg = await send(embed=e, **({"file": gif_file("loading")} if self.gif else {}))
+        self.task = asyncio.create_task(self._loop())
+        return self.msg
+
+    async def _loop(self):
+        try:
+            nxt = time.time()
+            while True:
+                nxt += 1
+                await asyncio.sleep(max(0.0, nxt - time.time()))      # fixed 1s grid -> the timer never skips
+                if nxt < time.time() - 1:
+                    nxt = time.time()
+                self.frame += 1
+                await self._draw()
+        except asyncio.CancelledError:
+            pass
+
+    async def _draw(self):
+        try:
+            await self.msg.edit(embed=self.embed())
+        except discord.HTTPException:
+            pass
+
+    async def __call__(self, text):
+        self.step, self.text = min(self.step + 1, self.steps), text
+        await self._draw()
+
+    async def finish(self, embed, gif=None, content=None):
+        if self.task:
+            self.task.cancel()
+        kw = edit_gif(embed, gif)
+        if content is not None:
+            kw["content"] = content
+        await self.msg.edit(embed=embed, **kw)
+
+
 async def apply_edit(v, ram, cpu, disk, add_days=0):
     """Admin edit. Returns a list of human-readable notes."""
     notes = []
     if disk < v["disk"]:
-        notes.append(f"⚠️ Disk shrink is not supported (protects user data) – kept {v['disk']} GB.")
+        notes.append(f"⚠️ Disk shrink is not supported (protects user data) – kept **{v['disk']} GB**.")
         disk = v["disk"]
     elif disk > v["disk"]:
         notes.append(f"💽 Disk quota raised to **{disk} GB** (soft quota).")
     ex("UPDATE vps SET ram=?, cpu=?, disk=? WHERE id=?", ram, cpu, disk, v["id"])
     if ram != v["ram"] or cpu != v["cpu"]:
-        notes.append("🧠 RAM/CPU updated (shared mode – shown on panel).")
+        notes.append("🧠 RAM/CPU updated (shared mode – shown on the panel).")
     if add_days:
         base = max(now(), datetime.fromisoformat(v["expires"])) if v["expires"] else now()
         ex("UPDATE vps SET expires=? WHERE id=?", (base + timedelta(days=add_days)).isoformat(), v["id"])
@@ -1090,12 +1710,13 @@ async def deploy_flow(ctx, owner, ram, cpu, disk, free=False, days=None):
     if not is_admin(owner):
         lim, cnt = user_limit(owner.id), user_count(owner.id)
         if cnt >= lim:
-            return await ctx.send(embed=simple("🚫 VPS limit reached", f"{owner.mention} has **{cnt}/{lim}** VPS.\n"
-                                               f"Admins can raise it with `{PREFIX}userlimit @user <n>`.", 0xE74C3C))
-    node_id = await pick_node(ctx)
+            return await ctx.send(embed=bad("VPS limit reached", f"{owner.mention} has **{cnt}/{lim}** VPS.\n"
+                                            f"Admins can raise it with `{PREFIX}userlimit @user <n>`."))
+    spec = (owner, ram, cpu, disk, EXPIRY_DAYS if days is None else days)
+    node_id = await pick_node(ctx, spec)
     if not node_id:
         return
-    image = await pick_os(ctx)
+    image = await pick_os(ctx, spec)
     if not image:
         return
     vid = uuid.uuid4().hex[:8]
@@ -1105,54 +1726,50 @@ async def deploy_flow(ctx, owner, ram, cpu, disk, free=False, days=None):
        vid, owner.id, node_id, image, ram, cpu, disk, now().isoformat(), exp, 1 if free else 0,
        make_hostname(owner.name, vid))
     v = get_vps(vid)
-    msg = await ctx.send(embed=simple("⏳ Creating VPS", "Starting…"))
-
-    async def progress(t):
-        await msg.edit(embed=simple("⏳ Creating VPS", t))
+    prog = Progress("Creating your VPS", 3)
+    await prog.start(ctx.send)
     try:
-        warn = await provision(v, progress)
+        issues = await provision(v, prog)
     except Exception as e:
         log.exception("provision failed")
         await destroy(get_vps(vid) or v)
         ex("DELETE FROM vps WHERE id=?", vid)
-        return await msg.edit(embed=simple("❌ Creation failed", f"```{str(e)[:900]}```", 0xE74C3C))
+        poke()
+        return await prog.finish(bad("Creation failed", f"```{str(e)[:900]}```"))
+    poke()
     v = get_vps(vid)
     # ---- full details + control panel go to the OWNER'S DM ----
-    det = discord.Embed(title="🌟 VPS Created Successfully", color=0x2ECC71)
-    det.add_field(name="➤ Owner", value=owner.mention, inline=True)
-    det.add_field(name="➤ VPS No / ID", value=f"#{vps_number(v)} • `{vid}`", inline=True)
-    det.add_field(name="➤ Hostname", value=f"`{hostname_of(v)}`", inline=True)
-    det.add_field(name="➤ Node", value=get_node(v["node_id"])["name"], inline=False)
-    det.add_field(name="➤ Resources", value=f"**RAM:** {ram} GB (shared)\n**CPU:** {cpu} Cores (shared)\n"
-                                           f"**Storage:** {disk} GB ({v['mode']})", inline=False)
-    det.add_field(name="➤ OS", value=dict((b, a) for a, b in OS_OPTIONS).get(image, image), inline=True)
-    det.add_field(name="➤ Expires", value=fmt_exp(v), inline=True)
-    det.add_field(name="➤ Control", value=f"Use the buttons below, or `{PREFIX}manage` in any channel the bot "
-                                         f"can see or right here in DMs. Press **SSHX** to get your terminal link (sent here).",
-                  inline=False)
-    if warn:
-        det.add_field(name="⚠️ Note", value=warn[:500], inline=False)
-    if LOGO:
-        det.set_thumbnail(url=LOGO)
-    det.set_footer(text=footer_text())
-    det.timestamp = discord.utils.utcnow()
+    det = discord.Embed(title="🌟  Your VPS is ready", color=LIME)
+    det.add_field(name="👤 Owner", value=owner.mention, inline=True)
+    det.add_field(name="🆔 VPS", value=f"#{vps_number(v)} • `{vid}`", inline=True)
+    det.add_field(name="🏷️ Hostname", value=f"`{hostname_of(v)}`", inline=True)
+    det.add_field(name="🖧 Node", value=f"`{get_node(v['node_id'])['name']}`", inline=True)
+    det.add_field(name="🐧 OS", value=f"`{OS_NAME.get(image, image)}`", inline=True)
+    det.add_field(name="📅 Expires", value=exp_rel(v), inline=True)
+    det.add_field(name="📦 Resources", value=f"```\nRAM   {ram} GB  (shared)\nCPU   {cpu} core{'s' if cpu != 1 else ''}  (shared)\nDISK  {disk} GB  ({v['mode']})\n```", inline=False)
+    det.add_field(name="🎛️ Control", value=f"Use the buttons below, or `{PREFIX}manage` in any channel the bot can see (or right here in DMs).\n"
+                                         f"Press **SSHX** or **Console** to get your terminal – the link is always sent privately here.", inline=False)
+    if issues:
+        det.add_field(name="⚠️ Note", value=issues[:500], inline=False)
+    brand(det)
     sent = False
     try:
-        await owner.send(embed=det)
+        await owner.send(embed=det, **with_gif(det, "success"))
         panel = Panel(vid, owner.id, admin_view=is_admin(owner), persistent=True)
-        pm = await owner.send(embed=await build_panel(v, 0), view=panel)
+        pm = await send_panel(owner, v, panel)
         ex("UPDATE vps SET dm_msg=? WHERE id=?", pm.id, vid)
         panel.start_live(pm)
         sent = True
     except discord.Forbidden:
         sent = False
     if sent:
-        await msg.edit(content=owner.mention, embed=simple(
-            "✅ VPS Created", f"{owner.mention} your VPS `{vid}` is ready!\n📩 Details and your control panel were sent to your **DMs**.", 0x2ECC71))
+        await prog.finish(good("VPS Created", f"{owner.mention} your VPS `{vid}` is ready!\n📩 Details and your live control panel were sent to your **DMs**."),
+                          gif="success", content=owner.mention)
     else:
-        await msg.edit(content=owner.mention, embed=simple(
-            "✅ VPS Created", f"{owner.mention} your VPS `{vid}` is ready, but I couldn't DM you.\n"
-                             f"Enable **Direct Messages** from server members, then use `{PREFIX}manage` to open your panel.", 0xF1C40F))
+        await prog.finish(caution("VPS Created", f"{owner.mention} your VPS `{vid}` is ready, but I couldn't DM you.\n"
+                                  f"Enable **Direct Messages** from server members, then use `{PREFIX}manage` to open your panel."),
+                          gif="success", content=owner.mention)
+
 
 # ───────────────────────────── manage panel ─────────────────────────────
 locks = {}
@@ -1171,18 +1788,18 @@ class EditModal(discord.ui.Modal):
 
     async def on_submit(self, i):
         if not is_admin(i.user):
-            return await i.response.send_message("🚫 Admins only.", ephemeral=True)
+            return await i.response.send_message(embed=bad("Admins only", chrome=False), ephemeral=True)
         try:
             ram, cpu, disk, days = (int(x.value) for x in (self.ram, self.cpu, self.disk, self.days))
             assert min(ram, cpu, disk) >= 1 and days >= 0
         except (ValueError, AssertionError):
-            return await i.response.send_message("⚠️ Use whole numbers (RAM/CPU/disk ≥ 1).", ephemeral=True)
+            return await i.response.send_message(embed=caution("Check your numbers", "Use whole numbers (RAM / CPU / disk ≥ 1).", chrome=False), ephemeral=True)
         v = get_vps(self.vid)
         if not v:
-            return await i.response.send_message("❌ VPS no longer exists.", ephemeral=True)
+            return await i.response.send_message(embed=bad("VPS no longer exists", chrome=False), ephemeral=True)
         await i.response.defer(ephemeral=True, thinking=True)
         notes = await apply_edit(v, ram, cpu, disk, days)
-        await i.followup.send(embed=simple("✅ VPS updated", "\n".join(notes) or "Saved.", 0x2ECC71), ephemeral=True)
+        await i.followup.send(embed=good("VPS updated", "\n".join(notes) or "Saved."), ephemeral=True)
 
 
 class Panel(discord.ui.View):
@@ -1204,8 +1821,12 @@ class Panel(discord.ui.View):
     async def _live(self):
         deadline = time.time() + 900          # live refresh for 15 min, then press Refresh to resume
         try:
+            nxt = time.time()
             while not self.is_finished() and time.time() < deadline:
-                await asyncio.sleep(LIVE_INTERVAL)
+                nxt += LIVE_INTERVAL
+                await asyncio.sleep(max(0.0, nxt - time.time()))      # fixed beat: no drift, no skipped seconds
+                if nxt < time.time() - LIVE_INTERVAL:
+                    nxt = time.time()
                 v = get_vps(self.vid)
                 if not v:
                     return
@@ -1214,7 +1835,7 @@ class Panel(discord.ui.View):
                     continue
                 self.frame += 1
                 try:
-                    await self.message.edit(embed=await build_panel(v, self.frame))
+                    await push_panel(self.message, v, self.frame)
                 except discord.NotFound:
                     return
                 except Exception:
@@ -1236,28 +1857,28 @@ class Panel(discord.ui.View):
         # ONLY the owner of the VPS can press anything on this panel
         if i.user.id == self.owner_id:
             return True
-        await i.response.send_message("❌ This isn't your VPS. Only the owner can control it.", ephemeral=True)
+        await i.response.send_message(embed=bad("This isn't your VPS", "Only the owner can control it.", chrome=False), ephemeral=True)
         return False
 
     async def redraw(self, i):
         v = get_vps(self.vid)
         if v:
-            await i.message.edit(embed=await build_panel(v, self.frame), view=self)
+            await push_panel(i.message, v, self.frame, view=self)
 
     async def act(self, i, action):
         v = get_vps(self.vid)
         if not v:
-            return await i.response.send_message("❌ This VPS no longer exists.", ephemeral=True)
+            return await i.response.send_message(embed=bad("This VPS no longer exists", chrome=False), ephemeral=True)
         lock = locks.setdefault(v["id"], asyncio.Lock())
         if lock.locked():
-            return await i.response.send_message("⏳ Another action is running on this VPS.", ephemeral=True)
+            return await i.response.send_message(embed=caution("Busy", "Another action is already running on this VPS.", chrome=False), ephemeral=True)
         async with lock:
             try:
                 await self._do(i, v, action)
             except Exception as e:
                 log.exception("panel action failed")
                 try:
-                    await i.followup.send(f"❌ `{action}` failed: `{str(e)[:300]}`", ephemeral=True)
+                    await i.followup.send(embed=bad(f"{action.title()} failed", f"```{str(e)[:300]}```", chrome=False), ephemeral=True)
                 except discord.HTTPException:
                     pass
 
@@ -1265,68 +1886,68 @@ class Panel(discord.ui.View):
         if action in ("start", "stop", "restart", "refresh"):
             await i.response.defer()
             if action in ("start", "restart") and expired(v):
-                return await i.followup.send("⛔ This VPS has expired. Ask an admin to renew it.", ephemeral=True)
+                return await i.followup.send(embed=bad("VPS expired", "Ask an admin to renew it.", chrome=False), ephemeral=True)
             if action != "refresh":
                 ok, err = await lifecycle(v, action)
                 if not ok:
-                    await i.followup.send(f"❌ Could not {action}: `{err[:400]}`", ephemeral=True)
+                    await i.followup.send(embed=bad(f"Could not {action}", f"```{err[:400]}```", chrome=False), ephemeral=True)
             elif self.persistent and i.message:
                 self.start_live(i.message)       # resume live updates after pressing Refresh
             await self.redraw(i)
         elif action == "sshx":
             await i.response.defer(ephemeral=True, thinking=True)
             if (await info(v))["state"] != "running":
-                return await i.followup.send("❌ VPS is not running. Press **Start** first.", ephemeral=True)
+                return await i.followup.send(embed=caution("VPS is offline", "Press **Start** first.", chrome=False), ephemeral=True)
             link = await sshx_link(v)
             try:   # the link is private: it goes to the owner's DM, never the channel
-                await i.user.send(embed=simple(f"🌐 SSHX Session • VPS {v['id']}",
-                                               f"{link}\n\nPress **SSHX** again for a brand-new session.", 0x7289DA))
+                await i.user.send(embed=note(f"SSHX Session • VPS {v['id']}", f"{link}\n\nPress **SSHX** again for a brand-new session."))
             except discord.Forbidden:
-                return await i.followup.send("❌ I can't DM you. Enable **Direct Messages** from server members and press **SSHX** again.", ephemeral=True)
-            await i.followup.send("📩 Your SSHX link was sent to your **DMs**.", ephemeral=True)
+                return await i.followup.send(embed=bad("I can't DM you", "Enable **Direct Messages** from server members and press **SSHX** again.", chrome=False), ephemeral=True)
+            await i.followup.send(embed=good("Link sent", "Your SSHX link is in your **DMs**.", chrome=False), ephemeral=True)
         elif action == "console":
             await i.response.defer(ephemeral=True, thinking=True)
             if (await info(v))["state"] != "running":
-                return await i.followup.send("❌ VPS is not running. Press **Start** first.", ephemeral=True)
+                return await i.followup.send(embed=caution("VPS is offline", "Press **Start** first.", chrome=False), ephemeral=True)
             c = await console_link(v)
             try:   # credentials are private: DM only
-                await i.user.send(embed=simple(f"🖥️ Web Console • VPS {v['id']}",
-                                               f"**Open:** {c['url']}\n**Username:** `{c['user']}`\n**Password:** `{c['pw']}`\n\n"
-                                               f"Via {c['via']}. The link stops working when you press **Console** again or stop the VPS.", 0x2ECC71))
+                await i.user.send(embed=note(f"Web Console • VPS {v['id']}",
+                                             f"**Open:** {c['url']}\n**Username:** `{c['user']}`\n**Password:** `{c['pw']}`\n\n"
+                                             f"Via {c['via']}. The link stops working when you press **Console** again or stop the VPS."))
             except discord.Forbidden:
                 await close_console(v)
-                return await i.followup.send("❌ I can't DM you. Enable **Direct Messages** from server members and press **Console** again.", ephemeral=True)
-            await i.followup.send("📩 Your console link and login were sent to your **DMs**.", ephemeral=True)
+                return await i.followup.send(embed=bad("I can't DM you", "Enable **Direct Messages** from server members and press **Console** again.", chrome=False), ephemeral=True)
+            await i.followup.send(embed=good("Console ready", "Your link and login are in your **DMs**.", chrome=False), ephemeral=True)
         elif action == "reinstall":
             pv = Picker(i.user.id, "Select new OS", os_options())
-            await i.response.send_message("🐧 **Reinstall — choose the new OS** (all data will be wiped):", view=pv, ephemeral=True)
+            await i.response.send_message(embed=note("Reinstall", "Choose the new OS – **all data will be wiped**.", chrome=False), view=pv, ephemeral=True)
             image = await pv.wait_value()
             if not image:
                 return
             cv = Picker(i.user.id, "Confirm", confirm_options("Yes, wipe & reinstall"))
-            await i.followup.send("⚠️ This erases everything on the VPS. Continue?", view=cv, ephemeral=True)
+            await i.followup.send(embed=caution("Erase everything?", "This wipes the whole VPS and installs a fresh system.", chrome=False), view=cv, ephemeral=True)
             if await cv.wait_value() != "yes":
                 return
             ex("UPDATE vps SET image=? WHERE id=?", image, v["id"])
             v = get_vps(v["id"])
-            m = await i.followup.send("⏳ Reinstalling…", ephemeral=True, wait=True)
-
-            async def progress(t):
-                await m.edit(content=f"⏳ {t}")
+            prog = Progress("Reinstalling", 4)
+            await prog.start(lambda **kw: i.followup.send(ephemeral=True, wait=True, **kw))
             try:
-                warn = await provision(v, progress, fresh=False)
-                await m.edit(content="✅ Reinstall complete." + (f"\n⚠️ {warn}" if warn else ""))
+                issues = await provision(v, prog, fresh=False)
+                await prog.finish(good("Reinstall complete", ("⚠️ " + issues) if issues else "Fresh system is up and running."), gif="success")
             except Exception as e:
-                await m.edit(content=f"❌ Reinstall failed: `{str(e)[:400]}`")
+                await prog.finish(bad("Reinstall failed", f"```{str(e)[:400]}```"))
+            poke()
             await self.redraw(i)
         elif action == "delete":
             cv = Picker(i.user.id, "Confirm", confirm_options("Yes, delete this VPS"))
-            await i.response.send_message("🗑️ Delete this VPS permanently?", view=cv, ephemeral=True)
+            await i.response.send_message(embed=caution("Delete this VPS?", "It will be removed **permanently** with all its data.", chrome=False), view=cv, ephemeral=True)
             if await cv.wait_value() != "yes":
                 return
             await destroy(v)
             ex("DELETE FROM vps WHERE id=?", v["id"])
-            await i.message.edit(content="🗑️ This VPS was deleted.", embed=None, view=None)
+            poke()
+            PANEL_GIF.pop(i.message.id, None)
+            await i.message.edit(embed=good("VPS deleted", f"`{v['id']}` was removed."), attachments=[], view=None)
             if self.live:
                 self.live.cancel()
             self.stop()
@@ -1343,21 +1964,21 @@ class Panel(discord.ui.View):
     async def b_restart(self, i, b):
         await self.act(i, "restart")
 
-    @discord.ui.button(custom_id="vp_sshx", label="SSHX", emoji="❎", style=discord.ButtonStyle.secondary, row=0)
-    async def b_sshx(self, i, b):
-        await self.act(i, "sshx")
+    @discord.ui.button(custom_id="vp_refresh", label="Refresh", emoji="🔄", style=discord.ButtonStyle.secondary, row=0)
+    async def b_refresh(self, i, b):
+        await self.act(i, "refresh")
 
     @discord.ui.button(custom_id="vp_console", label="Console", emoji="🖥️", style=discord.ButtonStyle.secondary, row=1)
     async def b_console(self, i, b):
         await self.act(i, "console")
 
-    @discord.ui.button(custom_id="vp_reinstall", label="Reinstall", emoji="🔴", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(custom_id="vp_sshx", label="SSHX", emoji="🔗", style=discord.ButtonStyle.secondary, row=1)
+    async def b_sshx(self, i, b):
+        await self.act(i, "sshx")
+
+    @discord.ui.button(custom_id="vp_reinstall", label="Reinstall", emoji="💿", style=discord.ButtonStyle.secondary, row=1)
     async def b_reinstall(self, i, b):
         await self.act(i, "reinstall")
-
-    @discord.ui.button(custom_id="vp_refresh", label="Refresh", emoji="🔄", style=discord.ButtonStyle.secondary, row=1)
-    async def b_refresh(self, i, b):
-        await self.act(i, "refresh")
 
     @discord.ui.button(custom_id="vp_delete", label="Delete", emoji="🗑️", style=discord.ButtonStyle.danger, row=1)
     async def b_delete(self, i, b):
@@ -1366,21 +1987,22 @@ class Panel(discord.ui.View):
     @discord.ui.button(custom_id="vp_renew", label="Renew +30d", emoji="📅", style=discord.ButtonStyle.success, row=2)
     async def b_renew(self, i, b):
         if not is_admin(i.user):
-            return await i.response.send_message("🚫 Admins only.", ephemeral=True)
+            return await i.response.send_message(embed=bad("Admins only", chrome=False), ephemeral=True)
         v = get_vps(self.vid)
         if not v:
-            return await i.response.send_message("❌ VPS no longer exists.", ephemeral=True)
+            return await i.response.send_message(embed=bad("VPS no longer exists", chrome=False), ephemeral=True)
         await apply_edit(v, v["ram"], v["cpu"], v["disk"], 30)
-        await i.response.send_message("✅ Renewed for 30 days. (Press **Start** if it was stopped.)", ephemeral=True)
+        await i.response.send_message(embed=good("Renewed for 30 days", "Press **Start** if it was stopped.", chrome=False), ephemeral=True)
 
     @discord.ui.button(custom_id="vp_edit", label="Edit (Admin)", emoji="✏️", style=discord.ButtonStyle.primary, row=2)
     async def b_edit(self, i, b):
         if not is_admin(i.user):
-            return await i.response.send_message("🚫 Admins only.", ephemeral=True)
+            return await i.response.send_message(embed=bad("Admins only", chrome=False), ephemeral=True)
         v = get_vps(self.vid)
         if not v:
-            return await i.response.send_message("❌ VPS no longer exists.", ephemeral=True)
+            return await i.response.send_message(embed=bad("VPS no longer exists", chrome=False), ephemeral=True)
         await i.response.send_modal(EditModal(v))
+
 
 # ───────────────────────────── bot + commands ─────────────────────────────
 intents = discord.Intents.default()
@@ -1398,6 +2020,11 @@ async def on_ready():
     except FileNotFoundError:
         rc, o, e = 1, "", "proot not found - run: apt install proot"
     log.info("Logged in as %s | proot: %s", bot.user, o.splitlines()[0] if rc == 0 and o else f"ERROR {e}")
+    # server renamed? rewrite every VPS hostname to  <servername>-<user>-<id>  (the bot re-applies it inside each VPS below)
+    for r in q("SELECT id, hostname FROM vps WHERE hostname IS NOT NULL AND hostname<>''"):
+        parts = r["hostname"].rsplit("-", 2)
+        if len(parts) == 3 and parts[0] != HOST_SLUG:
+            ex("UPDATE vps SET hostname=? WHERE id=?", f"{HOST_SLUG}-{parts[1]}-{parts[2]}", r["id"])
     for r in q("SELECT id, owner FROM vps WHERE hostname IS NULL OR hostname=''"):
         try:
             u = bot.get_user(r["owner"]) or await bot.fetch_user(r["owner"])
@@ -1435,37 +2062,38 @@ async def on_command_error(ctx, err):
     if isinstance(err, commands.CommandNotFound):
         return
     if isinstance(err, commands.CheckFailure):
-        return await ctx.send("🚫 Admins only.")
+        return await ctx.send(embed=bad("Admins only", "You need admin permission to use this command."))
     if isinstance(err, (commands.MissingRequiredArgument, commands.BadArgument)):
-        return await ctx.send(f"⚠️ Usage: `{PREFIX}{ctx.command.qualified_name} {ctx.command.signature}`")
+        return await ctx.send(embed=caution("Wrong usage", f"`{PREFIX}{ctx.command.qualified_name} {ctx.command.signature}`"))
     log.exception("command error", exc_info=err)
-    await ctx.send(f"❌ Error: `{str(err)[:300]}`")
+    await ctx.send(embed=bad("Something went wrong", f"```{str(err)[:300]}```"))
 
 
-@tasks.loop(seconds=10)
+@tasks.loop(seconds=3)
 async def fleet_task():
     global TICK
     TICK += 1
     try:
         await refresh_fleet()
+        FLEET["cpu"] = host_cpu()
+        H_RUN.append(FLEET["running"])
+        if ws_ms() is not None:
+            H_WS.append(ws_ms())
+        if FLEET["cpu"] is not None:
+            H_CPU.append(FLEET["cpu"])
     except Exception:
         log.exception("fleet refresh failed")
 
 
-PRES = 0
-
-
-@tasks.loop(seconds=20)
+@tasks.loop(seconds=15)
 async def presence_task():
-    global PRES
-    PRES += 1
-    f = FLEET
-    texts = [f"{f['total']}/{f['cap']} VPS | {f['running']} Running", f"{PREFIX}help • {BRAND}", f"Made by {CREDIT}"]
-    await bot.change_presence(status=discord.Status.online,
-                              activity=discord.Activity(type=discord.ActivityType.watching, name=texts[PRES % len(texts)]))
+    try:
+        await set_presence()
+    except Exception:
+        log.debug("presence update failed", exc_info=True)
 
 
-@tasks.loop(seconds=10)
+@tasks.loop(seconds=1)
 async def dash_task():
     items = [x for x in get_set("dashboards", "").split(",") if ":" in x]
     keep = []
@@ -1489,140 +2117,341 @@ async def expiry_task():
         await stop_vps(v)
 
 
+# ───────────────────────────── help menu ─────────────────────────────
+def help_embed(key):
+    p = PREFIX
+    e = discord.Embed(color=LIME)
+    if key == "users":
+        e.title = "👤  User commands"
+        e.description = (f"`{p}manage` – your own **live** panel (works in servers and DMs)\n"
+                         f"`{p}list` – your VPS and their status\n"
+                         f"`{p}deploy` – claim a free VPS *(when enabled)*\n"
+                         f"`{p}ping` – bot, node and internet latency\n"
+                         f"`{p}uptime` – bot / host uptime and live server stats\n\n"
+                         f"🔒 SSHX links and console logins are always sent to your **DMs**.")
+    elif key == "admins":
+        e.title = "🛠️  Admin commands"
+        e.description = (f"`{p}create <ram> <cpu> <storage> @user [days]` – create a VPS of any size\n"
+                         f"`{p}editvps <vps_id> <ram> <cpu> <disk>` – edit a VPS (disk grows live)\n"
+                         f"`{p}renew <vps_id> <days>` • `{p}delete-vps @user <vps_id>`\n"
+                         f"`{p}purge-protect <vps_id> on|off`\n"
+                         f"`{p}userlimit @user [n|reset]` • `{p}defaultlimit [n]`\n"
+                         f"`{p}slotlimit set|add|remove <n>` – total VPS slots (e.g. `{p}slotlimit set 50`)\n"
+                         f"`{p}freedeploy enable|disable|spec <ram> <cpu> <disk>|limit <n>`\n"
+                         f"`{p}admin-add @user` • `{p}admin-remove @user` • `{p}admin-list`")
+    elif key == "nodes":
+        e.title = "🖧  Nodes & dashboard"
+        e.description = (f"`{p}dashboard` – post a live fleet dashboard in this channel\n"
+                         f"`{p}dashboard stop` – stop dashboards in this channel\n"
+                         f"`{p}node-add <name> local [max]` • `{p}node-list` • `{p}node-remove <id>`\n"
+                         f"`{p}slotlimit set <n>` • `{p}slotlimit add <n>` • `{p}slotlimit remove <n>` – change total VPS slots\n"
+                         f"`{p}node-limit <id> <max>` – change a node's VPS capacity")
+    else:
+        t, c, r = FLEET["total"], FLEET["cap"], FLEET["running"]
+        e.title = f"◈  {BRAND} VPS Bot"
+        e.description = (f"Fast, private Ubuntu VPS you control from Discord.\n"
+                         f"```\nINSTANCES {bar(t / c * 100 if c else 0, 12)} {t}/{c}\nONLINE    {bar(r / t * 100 if t else 0, 12)} {r}\n```"
+                         f"Pick a category in the menu below. 👇")
+        e.add_field(name="👤 Users", value=f"`{p}manage` `{p}list` `{p}deploy` `{p}ping` `{p}uptime`", inline=False)
+        e.add_field(name="🛠️ Admins", value=f"`{p}create` `{p}editvps` `{p}renew` `{p}userlimit` `{p}slotlimit` `{p}freedeploy` …", inline=False)
+        e.add_field(name="🖧 Nodes", value=f"`{p}dashboard` `{p}node-list` `{p}node-limit` …", inline=False)
+    if gif_exists("banner"):
+        e.set_image(url="attachment://banner.gif")
+    return brand(e)
+
+
+class HelpView(discord.ui.View):
+    def __init__(self, user_id):
+        super().__init__(timeout=180)
+        self.user_id, self.message = user_id, None
+        self.sel = discord.ui.Select(placeholder="Choose a category…", options=[
+            discord.SelectOption(label="Overview", value="home", emoji="🏠", description="Start here"),
+            discord.SelectOption(label="User commands", value="users", emoji="👤", description="Manage your VPS"),
+            discord.SelectOption(label="Admin commands", value="admins", emoji="🛠️", description="Create, edit, renew, limits"),
+            discord.SelectOption(label="Nodes & dashboard", value="nodes", emoji="📡", description="Capacity and live dashboard")])
+        self.sel.callback = self.cb
+        self.add_item(self.sel)
+
+    async def interaction_check(self, i):
+        if i.user.id == self.user_id:
+            return True
+        await i.response.send_message(embed=bad("Not your menu", f"Run `{PREFIX}help` to open your own.", chrome=False), ephemeral=True)
+        return False
+
+    async def cb(self, i):
+        await i.response.edit_message(embed=help_embed(self.sel.values[0]), view=self)
+
+    async def on_timeout(self):
+        for c in self.children:
+            c.disabled = True
+        try:
+            await self.message.edit(view=self)
+        except Exception:
+            pass
+
+
+def loading_embed(title, text):
+    e = discord.Embed(title=title, description=text, color=LIME)
+    if gif_exists("loading"):
+        e.set_thumbnail(url="attachment://loading.gif")
+    return brand(e)
+
+
+async def loading_send(ctx, title="Checking…", text="Fetching live data, one moment."):
+    """Every lookup command starts with this animated 'loading' card, then edits it into the result."""
+    return await ctx.send(embed=loading_embed(title, text), **({"file": gif_file("loading")} if gif_exists("loading") else {}))
+
+
+async def loading_done(msg, embed, gif=None, banner=False, min_wait=0.0, t0=None):
+    """Replace the loading card with the result. `gif` = thumbnail GIF name, `banner` = attach the banner image."""
+    if t0 is not None:
+        await asyncio.sleep(max(0.0, min_wait - (time.time() - t0)))      # let the loading GIF be seen
+    files = []
+    if gif and gif_exists(gif):
+        embed.set_thumbnail(url=f"attachment://{gif}.gif")
+        files.append(gif_file(gif))
+    if banner and gif_exists("banner"):
+        embed.set_image(url="attachment://banner.gif")
+        files.append(gif_file("banner"))
+    try:
+        await msg.edit(embed=embed, attachments=files)
+    except discord.HTTPException:
+        log.warning("GIF swap refused, editing without it", exc_info=True)
+        embed.set_thumbnail(url=None)
+        embed.set_image(url=None)
+        await msg.edit(embed=embed, attachments=[])
+
+
 @bot.command(name="help")
 async def help_cmd(ctx):
-    p = PREFIX
-    e = simple(f"{BRAND} VPS Bot", f"Made by **{CREDIT}**", 0x5865F2)
-    e.add_field(name="👤 Users", value=(f"`{p}manage` – your own LIVE panel (works in servers and DMs; SSHX link arrives in DM)\n"
-                                         f"`{p}list` – your VPS list\n`{p}deploy` – free VPS (when enabled)\n"
-                                         f"`{p}ping` • `{p}uptime`"), inline=False)
-    e.add_field(name="🛠️ Admins", value=(f"`{p}create <ram> <cpu> <storage> @user [days]` – any capacity\n"
-                                          f"`{p}editvps <vps_id> <ram> <cpu> <disk>` – edit a user's VPS (disk grows live)\n"
-                                          f"`{p}renew <vps_id> <days>` • `{p}delete-vps @user <vps_id>`\n"
-                                          f"`{p}userlimit @user [n|reset]` – per-user VPS limit\n"
-                                          f"`{p}defaultlimit [n]` – default limit for everyone\n"
-                                          f"`{p}dashboard [stop]` – live fleet dashboard\n"
-                                          f"`{p}freedeploy enable|disable|spec <ram> <cpu> <disk>|limit <n>`\n"
-                                          f"`{p}purge-protect <vps_id> on|off`\n"
-                                          f"`{p}admin-add @user` • `{p}admin-remove @user` • `{p}admin-list`\n"
-                                          f"`{p}node-add <name> local [max]` • `{p}node-list` • `{p}node-remove <id>`\n"
-                                          f"`{p}node-limit <id> <max>` – change a node's VPS capacity"), inline=False)
-    e.set_footer(text=footer_text())
-    await ctx.send(embed=e)
+    e = help_embed("home")
+    view = HelpView(ctx.author.id)
+    view.message = await ctx.send(embed=e, view=view, **({"file": gif_file("banner")} if gif_exists("banner") else {}))
+
+
+def _lat(ms_):
+    if ms_ is None:
+        return "⚪", "No response"
+    return ("🟢", "Excellent") if ms_ < 100 else ("🟡", "Good") if ms_ < 200 else ("🟠", "Fair") if ms_ < 350 else ("🔴", "Slow")
 
 
 @bot.command(name="ping")
 async def ping(ctx):
+    t0 = time.time()
+    m = await loading_send(ctx, "Measuring latency…", "Testing the gateway, Discord API and internet route.")
     t = time.perf_counter()
-    m = await ctx.send("🏓 Pinging…")
+    await m.edit(embed=loading_embed("Measuring latency…", "Testing the gateway, Discord API and internet route."))   # a real API round-trip
     rtt = (time.perf_counter() - t) * 1000
-    nodes = "\n".join(f"{'🟢' if n['ok'] else '🔴'} {n['name']}: `{ms(n['ms'])}`" for n in FLEET["nodes"])
-    await m.edit(content=None, embed=simple("🏓 Pong!", f"**WebSocket:** `{bot.latency * 1000:.0f} ms`\n**Message round-trip:** `{rtt:.0f} ms`\n{nodes}", 0x2ECC71))
+    inet = await _tcp_ping()
+    ws = ws_ms()
+    tests = [("Gateway", ws), ("Discord API", rtt), ("Internet", inet)]
+    worst = max((v for _, v in tests if v is not None), default=0)
+    e = discord.Embed(title="Latency report", color=LIME if worst < 200 else AMBER if worst < 350 else RED)
+    rows = []
+    for name, v in tests:
+        dot, word = _lat(v)
+        rows.append(f"{name:<12}{bar(min((v or 0) / 4, 100), 10)}  {('%4.0f ms' % v) if v is not None else '  — ms'}")
+        e.add_field(name=f"{dot} {name}", value=f"`{ms(v)}`\n{word}", inline=True)
+    e.description = "```\n" + "\n".join(rows) + "\n```"
+    if FLEET["nodes"]:
+        e.add_field(name="Nodes", value="\n".join(f"{'🟢' if n['ok'] else '🔴'} **{n['name']}** · `{ms(n['ms'])}`" for n in FLEET["nodes"]), inline=False)
+    brand(e)
+    await loading_done(m, e, gif="online" if worst < 350 else "offline", min_wait=1.2, t0=t0)
 
 
-@bot.command(name="uptime")
+def build_status():
+    hu, ld, hm, hd, hc = host_uptime(), host_load(), host_mem(), host_disk(), FLEET.get("cpu")
+    t, c, r, x = FLEET["total"], FLEET["cap"], FLEET["running"], FLEET["expired"]
+    e = discord.Embed(title=f"⏱️  {BRAND} Status", color=LIME)
+    e.description = f"🟢 **All systems operational**\n```\nINSTANCES {bar(t / c * 100 if c else 0, 12)} {t}/{c}\nONLINE    {bar(r / t * 100 if t else 0, 12)} {r}\n```"
+    e.add_field(name="🤖 Bot uptime", value=f"`{dur(time.time() - START_TIME)}`\nsince <t:{int(START_TIME)}:R>", inline=True)
+    e.add_field(name="🖧 Host uptime", value=f"`{dur(hu)}`" if hu else "`n/a`", inline=True)
+    e.add_field(name="📡 Latency", value=f"`{ms(ws_ms())}`", inline=True)
+    e.add_field(name="🟢 Active", value=f"`{r}`", inline=True)
+    e.add_field(name="📦 Remaining", value=f"`{max(c - t, 0)}` slots", inline=True)
+    e.add_field(name="⌛ Expired", value=f"`{x}`", inline=True)
+    sysrows = []
+    if hc is not None:
+        sysrows.append(f"CPU   {bar(hc, 12)} {hc:.0f}%")
+    if hm:
+        sysrows.append(f"RAM   {bar(hm[0] / hm[1] * 100, 12)} {hm[0]:.1f}/{hm[1]:.1f} GB")
+    if hd:
+        sysrows.append(f"DISK  {bar(hd[0] / hd[1] * 100, 12)} {hd[0]:.0f}/{hd[1]:.0f} GB")
+    if ld:
+        sysrows.append(f"LOAD  {' / '.join(f'{v:.2f}' for v in ld)}")
+    if sysrows:
+        e.add_field(name="🖥️ Host", value="```\n" + "\n".join(sysrows) + "\n```", inline=False)
+    e.add_field(name="🧩 Runtime", value=f"Python `{platform.python_version()}` • discord.py `{discord.__version__}` • `{platform.machine()}`", inline=False)
+    if gif_exists("banner"):
+        e.set_image(url="attachment://banner.gif")
+    return brand(e)
+
+
+@bot.command(name="uptime", aliases=["status", "stats"])
 async def uptime(ctx):
-    try:
-        host = dur(float(open("/proc/uptime").read().split()[0]))
-    except OSError:
-        host = "n/a"
-    total = q("SELECT COUNT(*) c FROM vps")[0]["c"]
-    await ctx.send(embed=simple("⏱️ Uptime", f"**Bot:** `{dur(time.time() - START_TIME)}`\n**Host:** `{host}`\n**VPS deployed:** `{total}`", 0x2ECC71))
+    """Live status: the timers tick every second for 10 minutes."""
+    t0 = time.time()
+    msg = await loading_send(ctx, "Checking status…", "Reading host and VPS numbers.")
+    await refresh_fleet()
+    FLEET["cpu"] = host_cpu() or FLEET.get("cpu")
+    await loading_done(msg, build_status(), banner=True, min_wait=1.2, t0=t0)
+    end = time.time() + 600
+    nxt = time.time()
+    while time.time() < end:
+        nxt += 1
+        await asyncio.sleep(max(0.0, nxt - time.time()))       # fixed 1s grid -> no drift
+        if nxt < time.time() - 1:
+            nxt = time.time()                                  # fell behind (rate limit): skip ahead, don't burst
+        try:
+            await msg.edit(embed=build_status())
+        except discord.NotFound:
+            return
+        except Exception:
+            log.debug("uptime live edit failed", exc_info=True)
+
+
+def _checking_embed(who):
+    e = discord.Embed(title="Checking your VPS…", color=LIME,
+                      description=f"Looking up the servers linked to {who.mention}.\nThis only takes a moment.")
+    if gif_exists("loading"):
+        e.set_thumbnail(url="attachment://loading.gif")
+    return brand(e)
+
+
+def _no_vps_embed(who):
+    free = get_set("free_enabled", "0") == "1"
+    e = discord.Embed(title="No VPS on this account", color=GRAY,
+                      description=f"{who.mention}, there is no server linked to you yet.")
+    e.add_field(name="How to get one",
+                value=(f"• Run `{PREFIX}deploy` to claim a free VPS\n" if free else "") +
+                      "• Ask an admin to create one for you",
+                inline=False)
+    return brand(e)
+
+
+async def _show_panel(msg, v, panel):
+    """Turn the 'checking' message into the live VPS panel (swaps the loading GIF for the status GIF)."""
+    e, key = await build_panel(v, 0)
+    kw = {"embed": e, "view": panel}
+    if gif_exists(key):
+        e.set_thumbnail(url=f"attachment://{key}.gif")
+        kw["attachments"] = [gif_file(key)]
+    else:
+        kw["attachments"] = []
+    await msg.edit(**kw)
+    PANEL_GIF[msg.id] = key
+    panel.start_live(msg)
 
 
 @bot.command(name="manage")
 async def manage(ctx):
     target = ctx.author          # everyone (admins too) can only open THEIR OWN panel
+    msg = await ctx.send(embed=_checking_embed(target), **({"file": gif_file("loading")} if gif_exists("loading") else {}))
+    t0 = time.time()
     rows = q("SELECT * FROM vps WHERE owner=? ORDER BY rowid", target.id)
+    await asyncio.sleep(max(0.0, 1.2 - (time.time() - t0)))      # let the loading GIF be seen
     if not rows:
-        return await ctx.send(embed=simple("❌ No VPS", f"{target.mention} has no VPS.", 0xE74C3C))
+        return await msg.edit(embed=_no_vps_embed(target), attachments=[])
     v = rows[0]
     if len(rows) > 1:
-        opts = [discord.SelectOption(label=f"VPS #{n} • {r['id']}", description=f"{r['image']} • {r['ram']}GB/{r['cpu']}c/{r['disk']}GB", value=r["id"])
+        opts = [discord.SelectOption(label=f"VPS #{n} • {r['id']}", description=f"{OS_NAME.get(r['image'], r['image'])} • {r['ram']}GB / {r['cpu']}c / {r['disk']}GB", value=r["id"], emoji="🖥️")
                 for n, r in enumerate(rows, 1)]
         pv = Picker(ctx.author.id, "Select a VPS to manage", opts)
-        m = await ctx.send("🖥️ **Which VPS do you want to manage?**", view=pv)
+        await msg.edit(embed=note("Which VPS?", f"You have **{len(rows)}** servers. Pick the one to manage.", chrome=False), view=pv, attachments=[])
         vid = await pv.wait_value()
         if not vid:
-            return await m.delete()
+            return await msg.delete()
         v = get_vps(vid)
     panel = Panel(v["id"], target.id, admin_view=is_admin(ctx.author))
-    msg = await ctx.send(embed=await build_panel(v, 0), view=panel)
-    panel.start_live(msg)
+    await _show_panel(msg, v, panel)
 
 
 @bot.command(name="list")
 async def list_cmd(ctx, user: discord.User = None):
-    if user and is_admin(ctx.author):
+    t0 = time.time()
+    lm = await loading_send(ctx, "Loading VPS list…", "Checking which servers are online.")
+    admin = is_admin(ctx.author)
+    if user and admin:
         rows = q("SELECT * FROM vps WHERE owner=? ORDER BY rowid", user.id)
-    elif is_admin(ctx.author):
+    elif admin:
         rows = q("SELECT * FROM vps ORDER BY rowid")
     else:
         rows = q("SELECT * FROM vps WHERE owner=? ORDER BY rowid", ctx.author.id)
     if not rows:
-        return await ctx.send("📭 No VPS found.")
-    if not is_admin(ctx.author):
-        rows_note = f"\n\n📦 Your limit: **{len(rows)}/{user_limit(ctx.author.id)}** VPS"
-    else:
-        rows_note = ""
-    lines = [f"`{r['id']}` <@{r['owner']}> • {r['image']} • {r['ram']}GB/{r['cpu']}c/{r['disk']}GB • node {r['node_id']} • {fmt_exp(r)}" for r in rows]
-    await ctx.send(embed=simple("🖥️ VPS List", ("\n".join(lines)[:3800]) + rows_note))
+        return await loading_done(lm, note("No VPS found", "Nothing to show here yet."), min_wait=1.0, t0=t0)
+    procs = await scan()
+    lines = []
+    for r in rows:
+        dot = "🟢" if procs.get(f"vps-{r['id']}") else "🔴"
+        lines.append(f"{dot} `{r['id']}` <@{r['owner']}> • {OS_NAME.get(r['image'], r['image'])} • `{r['ram']}GB/{r['cpu']}c/{r['disk']}GB` • node {r['node_id']} • {exp_rel(r)}")
+    text, shown = "", 0
+    for ln in lines:
+        if len(text) + len(ln) > 3600:
+            break
+        text += ln + "\n"
+        shown += 1
+    if shown < len(lines):
+        text += f"… and **{len(lines) - shown}** more"
+    e = discord.Embed(title=f"🖥️  VPS List  •  {len(rows)}", description=text, color=LIME)
+    if not admin:
+        e.add_field(name="📦 Your limit", value=f"`{len(rows)}/{user_limit(ctx.author.id)}` VPS", inline=False)
+    await loading_done(lm, brand(e), min_wait=1.0, t0=t0)
 
 
 @bot.command(name="create")
 @admin_only
 async def create(ctx, ram: int, cpu: int, storage: int, user: discord.User, days: int = None):
     if min(ram, cpu, storage) < 1 or (days is not None and days < 0):
-        return await ctx.send("⚠️ RAM, CPU and storage must be at least 1.")
+        return await ctx.send(embed=caution("Check your numbers", "RAM, CPU and storage must be at least 1."))
     await deploy_flow(ctx, user, ram, cpu, storage, days=days)
 
 
 @bot.command(name="deploy")
 async def deploy(ctx):
     if get_set("free_enabled", "0") != "1":
-        return await ctx.send(embed=simple("🚫 Disabled", "Free deploy is currently disabled by the admins.", 0xE74C3C))
+        return await ctx.send(embed=bad("Free deploy is off", "Free deploy is currently disabled by the admins."))
     limit = int(get_set("free_limit", "1"))
     if q("SELECT COUNT(*) c FROM vps WHERE owner=? AND free=1", ctx.author.id)[0]["c"] >= limit:
-        return await ctx.send(embed=simple("🚫 Limit reached", f"You can only deploy {limit} free VPS.", 0xE74C3C))
+        return await ctx.send(embed=bad("Limit reached", f"You can only deploy {limit} free VPS."))
     await deploy_flow(ctx, ctx.author, int(get_set("free_ram", "2")), int(get_set("free_cpu", "1")), int(get_set("free_disk", "10")), free=True)
 
 
 @bot.group(name="freedeploy", invoke_without_command=True)
 async def freedeploy(ctx):
     on = get_set("free_enabled", "0") == "1"
-    await ctx.send(embed=simple("🆓 Free Deploy", f"**Status:** {'🟢 Enabled' if on else '🔴 Disabled'}\n"
-                                f"**Spec:** {get_set('free_ram', '2')} GB RAM • {get_set('free_cpu', '1')} CPU • {get_set('free_disk', '10')} GB disk\n"
-                                f"**Limit per user:** {get_set('free_limit', '1')}"))
+    await ctx.send(embed=note("Free Deploy", f"**Status:** {'🟢 Enabled' if on else '🔴 Disabled'}\n"
+                              f"**Spec:** {get_set('free_ram', '2')} GB RAM • {get_set('free_cpu', '1')} CPU • {get_set('free_disk', '10')} GB disk\n"
+                              f"**Limit per user:** {get_set('free_limit', '1')}"))
 
 
 @freedeploy.command(name="enable")
 @admin_only
 async def fd_enable(ctx):
     put_set("free_enabled", "1")
-    await ctx.send(embed=simple("✅ Free deploy enabled", f"Everyone can now use `{PREFIX}deploy`.", 0x2ECC71))
+    await ctx.send(embed=good("Free deploy enabled", f"Everyone can now use `{PREFIX}deploy`."))
 
 
 @freedeploy.command(name="disable")
 @admin_only
 async def fd_disable(ctx):
     put_set("free_enabled", "0")
-    await ctx.send(embed=simple("🔴 Free deploy disabled", "", 0xE74C3C))
+    await ctx.send(embed=bad("Free deploy disabled", f"`{PREFIX}deploy` is turned off."))
 
 
 @freedeploy.command(name="spec")
 @admin_only
 async def fd_spec(ctx, ram: int, cpu: int, disk: int):
     if min(ram, cpu, disk) < 1:
-        return await ctx.send("⚠️ Values must be at least 1.")
+        return await ctx.send(embed=caution("Check your numbers", "Values must be at least 1."))
     put_set("free_ram", ram); put_set("free_cpu", cpu); put_set("free_disk", disk)
-    await ctx.send(embed=simple("✅ Free spec updated", f"{ram} GB RAM • {cpu} CPU • {disk} GB disk", 0x2ECC71))
+    await ctx.send(embed=good("Free spec updated", f"{ram} GB RAM • {cpu} CPU • {disk} GB disk"))
 
 
 @freedeploy.command(name="limit")
 @admin_only
 async def fd_limit(ctx, n: int):
     put_set("free_limit", max(1, n))
-    await ctx.send(embed=simple("✅ Limit updated", f"Max {max(1, n)} free VPS per user.", 0x2ECC71))
+    await ctx.send(embed=good("Limit updated", f"Max {max(1, n)} free VPS per user."))
 
 
 @bot.command(name="delete-vps", aliases=["deletevps"])
@@ -1630,11 +2459,12 @@ async def fd_limit(ctx, n: int):
 async def delete_vps(ctx, user: discord.User, vps_id: str):
     v = find_vps(user.id, vps_id)
     if not v:
-        return await ctx.send(embed=simple("❌ Not found", f"{user.mention} has no VPS `{vps_id}`.", 0xE74C3C))
-    m = await ctx.send("🗑️ Deleting…")
+        return await ctx.send(embed=bad("Not found", f"{user.mention} has no VPS `{vps_id}`."))
+    m = await ctx.send(embed=note("Deleting…", f"{SPIN[0]} removing `{v['id']}`", chrome=False))
     await destroy(v)
     ex("DELETE FROM vps WHERE id=?", v["id"])
-    await m.edit(content=None, embed=simple("🗑️ VPS Deleted", f"`{v['id']}` owned by {user.mention} was removed.", 0x2ECC71))
+    poke()
+    await m.edit(embed=good("VPS Deleted", f"`{v['id']}` owned by {user.mention} was removed."))
 
 
 @bot.command(name="renew")
@@ -1642,10 +2472,11 @@ async def delete_vps(ctx, user: discord.User, vps_id: str):
 async def renew(ctx, vps_id: str, days: int):
     v = get_vps(vps_id)
     if not v:
-        return await ctx.send("❌ VPS not found.")
+        return await ctx.send(embed=bad("Not found", "No VPS with that ID."))
     base = max(now(), datetime.fromisoformat(v["expires"])) if v["expires"] else now()
     ex("UPDATE vps SET expires=? WHERE id=?", (base + timedelta(days=days)).isoformat(), vps_id)
-    await ctx.send(embed=simple("✅ Renewed", f"`{vps_id}` extended by {days} days.", 0x2ECC71))
+    poke()
+    await ctx.send(embed=good("Renewed", f"`{vps_id}` extended by **{days} days** • expires {exp_rel(get_vps(vps_id))}"))
 
 
 @bot.command(name="editvps")
@@ -1653,34 +2484,34 @@ async def renew(ctx, vps_id: str, days: int):
 async def editvps(ctx, vps_id: str, ram: int, cpu: int, disk: int):
     v = get_vps(vps_id)
     if not v:
-        return await ctx.send("❌ VPS not found.")
+        return await ctx.send(embed=bad("Not found", "No VPS with that ID."))
     if min(ram, cpu, disk) < 1:
-        return await ctx.send("⚠️ Values must be at least 1.")
+        return await ctx.send(embed=caution("Check your numbers", "Values must be at least 1."))
     notes = await apply_edit(v, ram, cpu, disk)
-    await ctx.send(embed=simple("✅ VPS updated", f"`{vps_id}` → {ram} GB RAM • {cpu} CPU • {get_vps(vps_id)['disk']} GB disk\n" + "\n".join(notes), 0x2ECC71))
+    await ctx.send(embed=good("VPS updated", f"`{vps_id}` → **{ram} GB** RAM • **{cpu}** CPU • **{get_vps(vps_id)['disk']} GB** disk\n" + "\n".join(notes)))
 
 
 @bot.command(name="userlimit")
 @admin_only
 async def userlimit(ctx, user: discord.User, n: str = None):
     if n is None:
-        return await ctx.send(embed=simple("📦 User limit", f"{user.mention}: **{user_count(user.id)}/{user_limit(user.id)}** VPS"))
+        return await ctx.send(embed=note("User limit", f"{user.mention}: **{user_count(user.id)}/{user_limit(user.id)}** VPS"))
     if n.lower() == "reset":
         ex("DELETE FROM user_limits WHERE user_id=?", user.id)
-        return await ctx.send(embed=simple("✅ Limit reset", f"{user.mention} now uses the default ({get_set('default_limit', str(DEFAULT_LIMIT))}).", 0x2ECC71))
+        return await ctx.send(embed=good("Limit reset", f"{user.mention} now uses the default (**{get_set('default_limit', str(DEFAULT_LIMIT))}**)."))
     if not n.isdigit():
-        return await ctx.send(f"⚠️ Usage: `{PREFIX}userlimit @user <number|reset>`")
+        return await ctx.send(embed=caution("Wrong usage", f"`{PREFIX}userlimit @user <number|reset>`"))
     ex("INSERT INTO user_limits(user_id,max_vps) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET max_vps=excluded.max_vps", user.id, int(n))
-    await ctx.send(embed=simple("✅ Limit set", f"{user.mention} can have up to **{n}** VPS (has {user_count(user.id)}).", 0x2ECC71))
+    await ctx.send(embed=good("Limit set", f"{user.mention} can have up to **{n}** VPS (has {user_count(user.id)})."))
 
 
 @bot.command(name="defaultlimit")
 @admin_only
 async def defaultlimit(ctx, n: int = None):
     if n is None:
-        return await ctx.send(embed=simple("📦 Default limit", f"**{get_set('default_limit', str(DEFAULT_LIMIT))}** VPS per user (admins exempt)."))
+        return await ctx.send(embed=note("Default limit", f"**{get_set('default_limit', str(DEFAULT_LIMIT))}** VPS per user (admins exempt)."))
     put_set("default_limit", max(0, n))
-    await ctx.send(embed=simple("✅ Default limit updated", f"Everyone without a custom limit: **{max(0, n)}** VPS.", 0x2ECC71))
+    await ctx.send(embed=good("Default limit updated", f"Everyone without a custom limit: **{max(0, n)}** VPS."))
 
 
 @bot.command(name="dashboard")
@@ -1689,9 +2520,12 @@ async def dashboard(ctx, action: str = ""):
     items = [x for x in get_set("dashboards", "").split(",") if ":" in x]
     if action == "stop":
         put_set("dashboards", ",".join(x for x in items if not x.startswith(f"{ctx.channel.id}:")))
-        return await ctx.send("🛑 Dashboards in this channel stopped (delete the message to remove it).")
+        return await ctx.send(embed=good("Dashboards stopped", "Live dashboards in this channel stopped (delete the message to remove it)."))
+    t0 = time.time()
+    m = await loading_send(ctx, "Starting dashboard…", "Collecting live fleet data.")
     await refresh_fleet()
-    m = await ctx.send(embed=build_dashboard())
+    FLEET["cpu"] = FLEET.get("cpu") or host_cpu()
+    await loading_done(m, build_dashboard(), banner=True, min_wait=1.2, t0=t0)
     put_set("dashboards", ",".join(items + [f"{ctx.channel.id}:{m.id}"]))
 
 
@@ -1699,39 +2533,40 @@ async def dashboard(ctx, action: str = ""):
 @admin_only
 async def purge_protect(ctx, vps_id: str, state: str):
     if not get_vps(vps_id):
-        return await ctx.send("❌ VPS not found.")
-    ex("UPDATE vps SET purge=? WHERE id=?", 1 if state.lower() in ("on", "enable", "1") else 0, vps_id)
-    await ctx.send(f"🔒 Purge protection for `{vps_id}`: **{state.lower()}**")
+        return await ctx.send(embed=bad("Not found", "No VPS with that ID."))
+    on = state.lower() in ("on", "enable", "1")
+    ex("UPDATE vps SET purge=? WHERE id=?", 1 if on else 0, vps_id)
+    await ctx.send(embed=good("Purge protection", f"`{vps_id}` → {'🔐 **enabled**' if on else '🔓 **disabled**'}"))
 
 
 @bot.command(name="admin-add", aliases=["adminadd"])
 @admin_only
 async def admin_add(ctx, user: discord.User):
     if user.bot:
-        return await ctx.send("⚠️ You can't make a bot an admin.")
+        return await ctx.send(embed=caution("Not allowed", "You can't make a bot an admin."))
     if is_admin_id(user.id):
-        return await ctx.send(embed=simple("ℹ️ Already admin", f"{user.mention} is already an admin.", 0xF1C40F))
+        return await ctx.send(embed=caution("Already admin", f"{user.mention} is already an admin."))
     ex("INSERT INTO admins(user_id,added_by,added_at) VALUES(?,?,?)", user.id, ctx.author.id, now().isoformat())
-    await ctx.send(embed=simple("✅ Admin added", f"{user.mention} is now an admin.\nAdded by {ctx.author.mention}.", 0x2ECC71))
+    await ctx.send(embed=good("Admin added", f"{user.mention} is now an admin.\nAdded by {ctx.author.mention}."))
 
 
 @bot.command(name="admin-remove", aliases=["adminremove"])
 @admin_only
 async def admin_remove(ctx, user: discord.User):
     if user.id in ADMIN_IDS:
-        return await ctx.send("🚫 That user is an owner admin (set in `.env`) and can't be removed from chat.")
+        return await ctx.send(embed=bad("Owner admin", "That user is an owner admin (set in `.env`) and can't be removed from chat."))
     if not q("SELECT 1 FROM admins WHERE user_id=?", user.id):
-        return await ctx.send(embed=simple("❌ Not an admin", f"{user.mention} is not a chat-added admin.", 0xE74C3C))
+        return await ctx.send(embed=bad("Not an admin", f"{user.mention} is not a chat-added admin."))
     ex("DELETE FROM admins WHERE user_id=?", user.id)
-    await ctx.send(embed=simple("✅ Admin removed", f"{user.mention} is no longer an admin.", 0x2ECC71))
+    await ctx.send(embed=good("Admin removed", f"{user.mention} is no longer an admin."))
 
 
 @bot.command(name="admin-list", aliases=["adminlist"])
 @admin_only
 async def admin_list(ctx):
-    owners = [f"👑 <@{i}> (owner)" for i in sorted(ADMIN_IDS)]
+    owners = [f"👑 <@{i}> • owner" for i in sorted(ADMIN_IDS)]
     added = [f"🛡️ <@{r['user_id']}> • added by <@{r['added_by']}>" for r in q("SELECT * FROM admins ORDER BY rowid")]
-    await ctx.send(embed=simple("🛡️ Admins", "\n".join(owners + added) or "No admins."))
+    await ctx.send(embed=note("Admins", "\n".join(owners + added) or "No admins."))
 
 
 @bot.command(name="node-add")
@@ -1739,48 +2574,91 @@ async def admin_list(ctx):
 async def node_add(ctx, name: str, host: str = "local", max_vps: int = 50):
     """proot edition only runs VPS on this machine, so only 'local' nodes exist."""
     if host.lower() != "local":
-        return await ctx.send(embed=simple("❌ Remote nodes unsupported", "The proot edition runs VPS on this machine only. Use `local`.", 0xE74C3C))
+        return await ctx.send(embed=bad("Remote nodes unsupported", "The proot edition runs VPS on this machine only. Use `local`."))
     ex("INSERT INTO nodes(name,host,max_vps) VALUES(?,?,?)", name, "", max_vps)
-    await ctx.send(embed=simple("✅ Node added", f"`{name}` (local, max {max_vps})", 0x2ECC71))
+    poke()
+    await ctx.send(embed=good("Node added", f"`{name}` (local, max {max_vps})"))
 
 
 @bot.command(name="node-list")
 @admin_only
 async def node_list(ctx):
-    lines = [f"`{n['id']}` **{n['name']}** • `{n['host'] or 'local'}` • "
-             f"{q('SELECT COUNT(*) c FROM vps WHERE node_id=?', n['id'])[0]['c']}/{n['max_vps']}" for n in q("SELECT * FROM nodes")]
-    await ctx.send(embed=simple("🖧 Nodes", "\n".join(lines)))
+    t0 = time.time()
+    nm = await loading_send(ctx, "Loading nodes…", "Probing each node.")
+    await refresh_fleet()
+    lines = []
+    for n in q("SELECT * FROM nodes"):
+        used = q("SELECT COUNT(*) c FROM vps WHERE node_id=?", n["id"])[0]["c"]
+        lines.append(f"`{n['id']}` **{n['name']}** • `{n['host'] or 'local'}`\n`{bar(used / n['max_vps'] * 100 if n['max_vps'] else 0, 14)}` {used}/{n['max_vps']}")
+    await loading_done(nm, note("Nodes", "\n\n".join(lines)), min_wait=1.0, t0=t0)
 
 
 @bot.command(name="node-limit", aliases=["nodelimit"])
 @admin_only
 async def node_limit(ctx, node_id: int, max_vps: int = None):
-    """2node-limit <node_id> <new_max>  - change a node's VPS capacity (the '50' in 'x/50')"""
+    """node-limit <node_id> <new_max>  - change a node's VPS capacity (the '50' in 'x/50')"""
     nd = get_node(node_id)
     if not nd:
-        return await ctx.send(embed=simple("❌ Node not found", f"No node with ID `{node_id}`. Use `{PREFIX}node-list`.", 0xE74C3C))
+        return await ctx.send(embed=bad("Node not found", f"No node with ID `{node_id}`. Use `{PREFIX}node-list`."))
     used = q("SELECT COUNT(*) c FROM vps WHERE node_id=?", node_id)[0]["c"]
     if max_vps is None:
-        return await ctx.send(embed=simple("📦 Node limit", f"**{nd['name']}**: `{used}/{nd['max_vps']}` VPS\nChange it with `{PREFIX}node-limit {node_id} <number>`."))
+        return await ctx.send(embed=note("Node limit", f"**{nd['name']}**: `{used}/{nd['max_vps']}` VPS\nChange it with `{PREFIX}node-limit {node_id} <number>`."))
     if max_vps < 1:
-        return await ctx.send("⚠️ Limit must be at least 1.")
+        return await ctx.send(embed=caution("Check your numbers", "Limit must be at least 1."))
     if max_vps < used:
-        return await ctx.send(embed=simple("⚠️ Too low", f"**{nd['name']}** already has **{used}** VPS. Choose **{used}** or more (or delete some VPS first).", 0xF1C40F))
+        return await ctx.send(embed=caution("Too low", f"**{nd['name']}** already has **{used}** VPS. Choose **{used}** or more (or delete some VPS first)."))
     ex("UPDATE nodes SET max_vps=? WHERE id=?", max_vps, node_id)
     await refresh_fleet()
-    await ctx.send(embed=simple("✅ Node limit updated", f"**{nd['name']}** capacity: `{nd['max_vps']}` → `{max_vps}` (using {used}).", 0x2ECC71))
+    poke()
+    await ctx.send(embed=good("Node limit updated", f"**{nd['name']}** capacity: `{nd['max_vps']}` → `{max_vps}` (using {used})."))
+
+
+@bot.command(name="slotlimit", aliases=["slots", "slot-limit"])
+@admin_only
+async def slotlimit(ctx, action: str = "", amount: int = None, node_id: int = None):
+    """slotlimit [set|add|remove <n> [node_id]] - total VPS slots (the '50' in 'x/50')"""
+    nodes = q("SELECT * FROM nodes ORDER BY id")
+    nd = get_node(node_id) if node_id else (nodes[0] if nodes else None)
+    if not nd:
+        return await ctx.send(embed=bad("No node", f"No node found. Use `{PREFIX}node-list`."))
+    used = q("SELECT COUNT(*) c FROM vps WHERE node_id=?", nd["id"])[0]["c"]
+    action = action.lower()
+    if action not in ("set", "add", "remove") or amount is None:
+        total, cap = len(q("SELECT id FROM vps")), sum(n["max_vps"] for n in nodes)
+        e = note("Slot limit", f"**{BRAND}** has `{total}/{cap}` slots in use.\n```\nSLOTS {bar(total / cap * 100 if cap else 0, 14)} {total}/{cap}\n```")
+        e.add_field(name="Change it", inline=False,
+                    value=(f"`{PREFIX}slotlimit set 50` – set the limit to 50\n"
+                           f"`{PREFIX}slotlimit add 10` – add 10 slots\n"
+                           f"`{PREFIX}slotlimit remove 10` – remove 10 slots\n"
+                           f"Add a node id at the end to target a node (default: **{nd['name']}**)."))
+        return await ctx.send(embed=e)
+    new = amount if action == "set" else nd["max_vps"] + amount if action == "add" else nd["max_vps"] - amount
+    if new < 1:
+        return await ctx.send(embed=caution("Check your numbers", "The limit must be at least 1."))
+    if new < used:
+        return await ctx.send(embed=caution("Too low", f"**{nd['name']}** already has **{used}** VPS. Choose **{used}** or more, or delete some VPS first."))
+    old = nd["max_vps"]
+    ex("UPDATE nodes SET max_vps=? WHERE id=?", new, nd["id"])
+    await refresh_fleet()
+    poke()
+    await ctx.send(embed=good("Slot limit updated", f"**{nd['name']}**: `{old}` → `{new}` slots ({used} in use, {new - used} free)."))
 
 
 @bot.command(name="node-remove")
 @admin_only
 async def node_remove(ctx, node_id: int):
     if q("SELECT 1 FROM vps WHERE node_id=?", node_id):
-        return await ctx.send("❌ Node still has VPS on it.")
+        return await ctx.send(embed=bad("Node in use", "Node still has VPS on it."))
     ex("DELETE FROM nodes WHERE id=?", node_id)
-    await ctx.send("✅ Node removed.")
+    poke()
+    await ctx.send(embed=good("Node removed"))
 
 
 if __name__ == "__main__":
     if not TOKEN:
         raise SystemExit("Set DISCORD_TOKEN in your .env file")
+    try:
+        _make_assets()                      # animated GIFs (first start only, ~1s)
+    except Exception:
+        log.exception("GIF generation failed - continuing without animated GIFs")
     bot.run(TOKEN)

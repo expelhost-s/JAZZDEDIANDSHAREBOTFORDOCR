@@ -1221,7 +1221,7 @@ def exp_rel(v):
 
 
 def footer_text():
-    return f"{BRAND} • Cloud VPS • {PREFIX}help"
+    return f"By JazzSpain • Cloud VPS • {PREFIX}help"        # fixed credit - not configurable
 
 
 def brand(e):
@@ -1584,7 +1584,7 @@ def setup_card(title, text, spec):
     e.add_field(name="Owner", value=owner.mention, inline=True)
     e.add_field(name="Plan", value=f"`{ram} GB` RAM\n`{cpu}` vCPU\n`{disk} GB` SSD", inline=True)
     e.add_field(name="Duration", value=f"`{days} days`" if days else "`No expiry`", inline=True)
-    e.set_footer(text=f"New VPS setup  |  {BRAND}")
+    e.set_footer(text="New VPS setup  |  By JazzSpain")
     return e
 
 

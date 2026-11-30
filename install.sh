@@ -7,13 +7,14 @@
 #
 #  Skip the questions by passing the values up front:
 #      sudo INSTALL_BOT=yes DISCORD_TOKEN=xxxx PREFIX=2 ADMIN_IDS=123,456 \
-#           HOST_NAME=KlyroCloud SERVER_NAME=MyServer bash install.sh
+#           HOST_NAME=KlyroCloud SERVER_NAME=MyServer PM2_NAME=jazzsharebot \
+#           APP_DIR=/opt/jazzsharebot bash install.sh
 #
 #  Re-running is safe: it updates the bot and keeps your .env and database.
 # ──────────────────────────────────────────────────────────────────────────────
 set -uo pipefail
 
-APP_DIR="${APP_DIR:-/opt/klyrocloud-bot}"
+APP_DIR="${APP_DIR:-}"            # chosen below (1 = /opt/jazzsharebot, 2 = /root/jazzsharebot)
 DATA_DIR="${DISK_DIR:-/var/lib/vpsbot}"
 SERVICE="klyrocloud-bot"
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -137,11 +138,28 @@ if [ "${INSTALL_BOT:-}" != "yes" ]; then
   echo
 fi
 
+# ── 0b. where should the bot live? ───────────────────────────────────────────
+if [ -z "$APP_DIR" ]; then
+  echo "  ${BOLD}Where should the bot be installed?${RST}"
+  echo "    ${LIME}1${RST}  /opt/jazzsharebot"
+  echo "    ${LIME}2${RST}  /root/jazzsharebot"
+  while :; do
+    PICK="$(ask "Choose 1 or 2" "1")"
+    case "$PICK" in
+      1) APP_DIR=/opt/jazzsharebot; break ;;
+      2) APP_DIR=/root/jazzsharebot; break ;;
+      *) echo "  ${RED}Please type 1 or 2.${RST}"; [ -r /dev/tty ] || { APP_DIR=/opt/jazzsharebot; break; } ;;
+    esac
+  done
+  echo
+fi
+
 # ── 1. configuration (asked up front, so the long part runs unattended) ──────
 ENV_FILE="$APP_DIR/.env"
 KEEP_ENV=0
 if [ -f "$ENV_FILE" ] && [ -z "${DISCORD_TOKEN:-}" ]; then
   KEEP_ENV=1
+  PM2N="${PM2_NAME:-$(cat "$APP_DIR/pm2.name" 2>/dev/null || true)}"; PM2N="${PM2N:-jazzsharebot}"
   echo "  ${DIM}Found an existing config at $ENV_FILE - keeping it.${RST}"
   echo
 else
@@ -154,6 +172,7 @@ else
   HOSTN="${HOST_NAME:-}";   [ -n "$HOSTN" ]  || HOSTN="$(ask "Host name" "KlyroCloud")"
   echo "  ${DIM}Server name = replaces KlyroCloud in the bot and in every VPS hostname${RST}"
   SRVN="${SERVER_NAME:-}";  [ -n "$SRVN" ]   || SRVN="$(ask "Server name" "KlyroCloud")"
+  PM2N="${PM2_NAME:-}";     [ -n "$PM2N" ]   || PM2N="$(ask "pm2 process name" "jazzsharebot")"
   echo
   TLEN=${#TOKEN}
   echo "  ${LIME}${BOLD}Summary${RST}"
@@ -162,6 +181,7 @@ else
   printf '    %s%-12s%s %s\n' "$DIM" "Admins" "$RST" "${ADMINS:-none}"
   printf '    %s%-12s%s %s\n' "$DIM" "Host name" "$RST" "$HOSTN"
   printf '    %s%-12s%s %s\n' "$DIM" "Server name" "$RST" "$SRVN"
+  printf '    %s%-12s%s %s\n' "$DIM" "pm2 name" "$RST" "$PM2N"
   printf '    %s%-12s%s %s\n' "$DIM" "Install dir" "$RST" "$APP_DIR"
   echo
   if [ "${INSTALL_BOT:-}" != "yes" ]; then
@@ -177,6 +197,7 @@ install_packages() {
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
     apt-get install -y -qq python3 python3-pip python3-venv curl ca-certificates tar gzip procps fonts-dejavu-core
+    command -v npm >/dev/null 2>&1 || apt-get install -y -qq nodejs npm
     if ! command -v proot >/dev/null 2>&1; then
       if ! apt-get install -y -qq proot; then
         case "$(uname -m)" in
@@ -186,13 +207,15 @@ install_packages() {
       fi
     fi
   elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y -q python3 python3-pip curl tar gzip procps-ng proot dejavu-sans-fonts
+    dnf install -y -q python3 python3-pip curl tar gzip procps-ng proot dejavu-sans-fonts nodejs npm
   elif command -v apk >/dev/null 2>&1; then
-    apk add --no-cache python3 py3-pip curl tar gzip procps proot ttf-dejavu
+    apk add --no-cache python3 py3-pip curl tar gzip procps proot ttf-dejavu nodejs npm
   else
     echo "unsupported system (need apt, dnf or apk)"; exit 1
   fi
   command -v proot >/dev/null 2>&1
+  command -v pm2 >/dev/null 2>&1 || npm install -g pm2
+  command -v pm2 >/dev/null 2>&1
 }
 
 copy_bot() {
@@ -235,27 +258,18 @@ EOF
 
 write_helpers() {
   set -e
-  cat > "$APP_DIR/run.sh" <<EOF
-#!/usr/bin/env bash
-cd "$APP_DIR"
-exec "$APP_DIR/venv/bin/python" vps_bot_proot.py
-EOF
-  chmod +x "$APP_DIR/run.sh"
+  echo "$PM2N" > "$APP_DIR/pm2.name"
   cat > /usr/local/bin/klyrobot <<EOF
 #!/usr/bin/env bash
-# klyrobot start|stop|restart|status|logs|edit
+# klyrobot start|stop|restart|status|logs|edit   (the bot runs under pm2 as "$PM2N")
 APP="$APP_DIR"
-SVC="$SERVICE"
-use_systemd() { command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files 2>/dev/null | grep -q "^\$SVC.service"; }
-pid() { pgrep -f "\$APP/venv/bin/python vps_bot_proot.py" | head -1; }
+NAME="$PM2N"
 case "\${1:-status}" in
-  start)   if use_systemd; then systemctl start "\$SVC"; else
-             [ -n "\$(pid)" ] && { echo "already running (pid \$(pid))"; exit 0; }
-             nohup "\$APP/run.sh" >>"\$APP/bot.log" 2>&1 & disown; sleep 1; echo "started (pid \$(pid))"; fi ;;
-  stop)    if use_systemd; then systemctl stop "\$SVC"; else [ -n "\$(pid)" ] && kill "\$(pid)" && echo stopped || echo "not running"; fi ;;
-  restart) "\$0" stop; sleep 1; "\$0" start ;;
-  status)  if use_systemd; then systemctl status "\$SVC" --no-pager; else [ -n "\$(pid)" ] && echo "running (pid \$(pid))" || echo "stopped"; fi ;;
-  logs)    if use_systemd; then journalctl -u "\$SVC" -f -n 100; else tail -n 100 -f "\$APP/bot.log"; fi ;;
+  start)   pm2 describe "\$NAME" >/dev/null 2>&1 && pm2 start "\$NAME" || pm2 start "\$APP/venv/bin/python" --name "\$NAME" --cwd "\$APP" --interpreter none -- vps_bot_proot.py; pm2 save >/dev/null ;;
+  stop)    pm2 stop "\$NAME"; pm2 save >/dev/null ;;
+  restart) pm2 restart "\$NAME" --update-env 2>/dev/null || pm2 start "\$APP/venv/bin/python" --name "\$NAME" --cwd "\$APP" --interpreter none -- vps_bot_proot.py; pm2 save >/dev/null ;;
+  status)  pm2 describe "\$NAME" ;;
+  logs)    pm2 logs "\$NAME" ;;
   edit)    \${EDITOR:-nano} "\$APP/.env" && echo "now run: klyrobot restart" ;;
   *)       echo "usage: klyrobot start|stop|restart|status|logs|edit" ;;
 esac
@@ -265,33 +279,16 @@ EOF
 
 start_bot() {
   set -e
-  if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-    cat > "/etc/systemd/system/${SERVICE}.service" <<EOF
-[Unit]
-Description=JAZZ BOT shared VPS bot
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=${APP_DIR}
-ExecStart=${APP_DIR}/venv/bin/python vps_bot_proot.py
-Restart=always
-RestartSec=5
-KillMode=process
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    systemctl daemon-reload
-    systemctl enable "$SERVICE" >/dev/null 2>&1 || true
-    systemctl restart "$SERVICE"
-    echo systemd > /tmp/.jazzbot_mode
-  else
-    /usr/local/bin/klyrobot restart
-    echo background > /tmp/.jazzbot_mode
+  # an older systemd install of this bot would fight pm2 for the same token
+  if command -v systemctl >/dev/null 2>&1 && [ -f "/etc/systemd/system/${SERVICE}.service" ]; then
+    systemctl disable --now "$SERVICE" >/dev/null 2>&1 || true
   fi
+  pm2 delete "$PM2N" >/dev/null 2>&1 || true
+  pm2 start "$APP_DIR/venv/bin/python" --name "$PM2N" --cwd "$APP_DIR" --interpreter none -- vps_bot_proot.py
+  pm2 startup systemd -u root --hp /root >/dev/null 2>&1 || true      # come back after a reboot (best effort)
+  pm2 save
   sleep 3
+  pm2 describe "$PM2N" | grep -q online
 }
 
 step 1 6 "System packages"        install_packages
@@ -301,18 +298,13 @@ step 4 6 "Settings"               write_config
 step 5 6 "klyrobot command"       write_helpers
 step 6 6 "Starting the bot"       start_bot
 
-MODE="$(cat /tmp/.jazzbot_mode 2>/dev/null)"; rm -f /tmp/.jazzbot_mode
-case "$MODE" in
-  systemd) RUN_AS="service, starts again after a reboot" ;;
-  *)       RUN_AS="background process (after a reboot: klyrobot start)" ;;
-esac
 PFX_SHOWN="$(grep -E '^PREFIX=' "$ENV_FILE" | cut -d= -f2)"
 
 # ── 3. done ───────────────────────────────────────────────────────────────────
 echo
 echo "  ${LIME}${BOLD}JAZZ BOT is online.${RST}"
 echo
-printf '    %s%-10s%s %s\n' "$DIM" "running" "$RST" "$RUN_AS"
+printf '    %s%-10s%s %s\n' "$DIM" "pm2" "$RST" "$PM2N  (saved with pm2 save)"
 printf '    %s%-10s%s %s\n' "$DIM" "folder" "$RST" "$APP_DIR"
 printf '    %s%-10s%s %s\n' "$DIM" "settings" "$RST" "$ENV_FILE"
 printf '    %s%-10s%s %s\n' "$DIM" "manage" "$RST" "klyrobot status | logs | restart | stop | edit"

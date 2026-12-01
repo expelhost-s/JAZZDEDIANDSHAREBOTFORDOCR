@@ -2,7 +2,7 @@
 # ──────────────────────────────────────────────────────────────────────────────
 #  JAZZ BOT - shared VPS bot installer (V1-JAZZ)
 #
-#  Put this file next to vps_bot_proot.py (and the assets/ folder) and run:
+#  Put this file next to vps_bot_proot.py (plus icon_art.py and the assets/ folder) and run:
 #      sudo bash install.sh
 #
 #  Skip the questions by passing the values up front:
@@ -223,6 +223,7 @@ copy_bot() {
   mkdir -p "$APP_DIR" "$DATA_DIR"
   if [ "$SRC_DIR" != "$APP_DIR" ]; then
     cp -f "$SRC_DIR/vps_bot_proot.py" "$APP_DIR/vps_bot_proot.py"
+    cp -f "$SRC_DIR/icon_art.py" "$APP_DIR/icon_art.py"
     if [ -d "$SRC_DIR/assets" ]; then
       mkdir -p "$APP_DIR/assets"
       cp -rf "$SRC_DIR/assets/." "$APP_DIR/assets/"
@@ -234,7 +235,7 @@ python_env() {
   set -e
   [ -x "$APP_DIR/venv/bin/python" ] || python3 -m venv "$APP_DIR/venv"
   "$APP_DIR/venv/bin/pip" install -q --upgrade pip
-  "$APP_DIR/venv/bin/pip" install -q "discord.py>=2.4" python-dotenv pillow
+  "$APP_DIR/venv/bin/pip" install -q "discord.py>=2.5" python-dotenv pillow
   "$APP_DIR/venv/bin/python" -c "import discord, dotenv, PIL"
 }
 

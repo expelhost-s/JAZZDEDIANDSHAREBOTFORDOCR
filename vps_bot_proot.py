@@ -8,7 +8,7 @@ PROOT edition: runs INSIDE a Docker-container VPS (no docker / LXC / root-on-hos
 * Needs: python3, proot (apt install proot), curl/tar. Token from .env -> DISCORD_TOKEN=...
 * VPS processes survive bot restarts; the bot auto-starts VPS after the host/container restarts.
 """
-import asyncio, os, platform, re, secrets, shutil, signal, socket, sqlite3, subprocess, tarfile, time, urllib.request, uuid, logging
+import asyncio, hashlib, os, platform, re, secrets, shutil, signal, socket, sqlite3, subprocess, tarfile, time, urllib.request, uuid, logging
 from collections import deque
 from datetime import datetime, timedelta, timezone
 
@@ -88,6 +88,10 @@ except sqlite3.OperationalError:
     pass
 try:  # container hostname: <servername>-<username>-<id>
     db.execute("ALTER TABLE vps ADD COLUMN hostname TEXT")
+except sqlite3.OperationalError:
+    pass
+try:  # 1 = created with create-dedi: the VPS sees only its own plan and usage
+    db.execute("ALTER TABLE vps ADD COLUMN dedi INTEGER DEFAULT 0")
 except sqlite3.OperationalError:
     pass
 if not db.execute("SELECT 1 FROM nodes").fetchone():
@@ -195,11 +199,152 @@ KILL_ON_EXIT_OK = _proot_supports("--kill-on-exit")
 log.info("proot --kill-on-exit supported: %s", KILL_ON_EXIT_OK)
 
 
+# ── create-dedi: LXC-like resource view without LXD ──────────────────────────
+DEDI_STATE = {}      # vps id -> [time, ticks, busy_jiffies, idle_jiffies, load]
+DEDI_FILES = {"meminfo": "/proc/meminfo", "cpuinfo": "/proc/cpuinfo", "stat": "/proc/stat", "loadavg": "/proc/loadavg",
+              "online": "/sys/devices/system/cpu/online", "present": "/sys/devices/system/cpu/present",
+              "possible": "/sys/devices/system/cpu/possible"}
+
+
+def is_dedi(v):
+    return "dedi" in v.keys() and bool(v["dedi"])
+
+
+def dedi_cores(v):
+    """The host cores this VPS is pinned to (never more than the host has)."""
+    host = sorted(os.sched_getaffinity(0))
+    n = max(1, min(int(v["cpu"]), len(host)))
+    start = int(hashlib.sha256(v["id"].encode()).hexdigest(), 16) % len(host)
+    return [host[(start + i) % len(host)] for i in range(n)]
+
+
+def _put(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def _dedi_write_sync(v, pids=()):
+    """Write this VPS's private /proc files from its plan and its OWN processes only."""
+    d = f"{vdir(v)}/dedi"
+    os.makedirs(d, exist_ok=True)
+    n = len(dedi_cores(v))
+    ticks, rss = _stats_sync(pids)
+    total = int(v["ram"]) * 1048576                                    # kB
+    used = min(total, rss // 1024)
+    free = total - used
+    _put(f"{d}/meminfo", "".join(f"{k + ':':<16}{x:>10} kB\n" for k, x in (
+        ("MemTotal", total), ("MemFree", free), ("MemAvailable", free), ("Buffers", 0), ("Cached", 0),
+        ("SwapCached", 0), ("Shmem", 0), ("SReclaimable", 0), ("SwapTotal", 0), ("SwapFree", 0))))
+
+    t, jps = time.time(), os.sysconf("SC_CLK_TCK")
+    st = DEDI_STATE.get(v["id"])
+    if not st:
+        st = DEDI_STATE[v["id"]] = [t, ticks, 0, int(uptime_secs(v) * jps), 0.0]
+    elif t - st[0] >= 0.5:
+        cap = (t - st[0]) * jps * n
+        busy = min(cap, max(0, ticks - st[1]))
+        st[:] = [t, ticks, st[2] + busy / n, st[3] + (cap - busy) / n, busy / (cap / n)]
+    busy_j, idle_j = int(st[2]), int(st[3])
+    row = f"{busy_j} 0 0 {idle_j} 0 0 0 0 0 0"
+    _put(f"{d}/stat", f"cpu  {busy_j * n} 0 0 {idle_j * n} 0 0 0 0 0 0\n" + "".join(f"cpu{i} {row}\n" for i in range(n))
+         + f"intr 0\nctxt 0\nbtime {int(t - uptime_secs(v))}\nprocesses {len(pids)}\nprocs_running 1\nprocs_blocked 0\n")
+    _put(f"{d}/loadavg", f"{st[4]:.2f} {st[4]:.2f} {st[4]:.2f} 1/{max(1, len(pids))} 1\n")
+
+    with open("/proc/cpuinfo") as f:
+        blocks = [b for b in f.read().split("\n\n") if re.search(r"^processor", b, re.M)]
+    _put(f"{d}/cpuinfo", "".join(re.sub(r"(?m)^(processor\s*:\s*)\d+", rf"\g<1>{i}", blocks[i % len(blocks)]) + "\n\n"
+                                 for i in range(n)) if blocks else "".join(f"processor\t: {i}\n\n" for i in range(n)))
+    for name in ("online", "present", "possible"):
+        _put(f"{d}/{name}", f"0-{n - 1}\n" if n > 1 else "0\n")
+
+
+def _dedi_df_sync(v, used_gb):
+    """`df` (and neofetch's Disk line) show this VPS's own usage against its plan."""
+    total = int(v["disk"]) * 1048576
+    used = min(total, int(used_gb * 1048576))
+    _put(f"{rootfs(v)}/etc/vps-df", f"{total} {used} {total - used} {used * 100 // total}\n")
+
+
+DF_WRAPPER = r"""#!/bin/sh
+# klyrocloud-dedi
+read t u a p < /etc/vps-df
+case " $* " in
+  *" -"*h*) g() { awk -v k="$1" 'BEGIN{printf "%.1fG", k/1048576}'; }; t=$(g $t); u=$(g $u); a=$(g $a); h=Size ;;
+  *) h=1K-blocks ;;
+esac
+echo "Filesystem $h Used Available Capacity Mounted on"
+echo "/dev/root $t $u $a $p% /"
+"""
+
+
+def _dedi_setup_sync(v):
+    """Install the df wrapper in dedi VPSes; remove it from others (a template may carry it)."""
+    w = f"{rootfs(v)}/usr/local/bin/df"
+    ours = os.path.isfile(w) and "klyrocloud-dedi" in open(w, errors="replace").read()
+    if not is_dedi(v):
+        if ours:
+            os.remove(w)
+        return
+    open(w, "w").write(DF_WRAPPER)
+    os.chmod(w, 0o755)
+    if not os.path.exists(f"{rootfs(v)}/etc/vps-df"):
+        _dedi_df_sync(v, 0)
+
+
 def proot_cmd(v, *cmd, kill_on_exit=False):
     c = [PROOT] + ([] if NATIVE_HL else ["--link2symlink"]) + ["-0"]
     if kill_on_exit and KILL_ON_EXIT_OK:
         c.append("--kill-on-exit")
-    return c + ["-r", rootfs(v), "-b", "/dev", "-b", "/proc", "-b", "/sys", "-w", "/root", *cmd]
+    up = uptime_file(v)
+    if not os.path.exists(up):
+        _write_uptime(v)
+    # the VPS gets its OWN /proc/uptime (time since this VPS started), not the uptime of the machine that hosts the bot
+    c += ["-r", rootfs(v), "-b", "/dev", "-b", "/proc", "-b", f"{up}:/proc/uptime", "-b", "/sys"]
+    if is_dedi(v):
+        if not os.path.isfile(f"{vdir(v)}/dedi/possible"):
+            _dedi_write_sync(v)
+        for name, target in DEDI_FILES.items():
+            c += ["-b", f"{vdir(v)}/dedi/{name}:{target}"]
+        if shutil.which("taskset"):                                    # really limits the VPS to its cores
+            c = ["taskset", "-c", ",".join(map(str, dedi_cores(v)))] + c
+    return c + ["-w", "/root", *cmd]
+
+
+def uptime_file(v):
+    return f"{vdir(v)}/proc.uptime"
+
+
+def uptime_secs(v):
+    """Seconds since this VPS was started (the creation counts as done when provisioning finishes - see provision())."""
+    try:
+        t0 = datetime.strptime(open(f"{vdir(v)}/started").read().strip()[:19], "%Y-%m-%dT%H:%M:%S")
+        return max(0.0, (now() - t0).total_seconds())
+    except (OSError, ValueError):
+        return 0.0
+
+
+def _write_uptime(v):
+    """Write the VPS's private /proc/uptime file ("<uptime> <idle>"), atomically so readers never see a half file."""
+    try:
+        s = uptime_secs(v)
+        os.makedirs(vdir(v), exist_ok=True)
+        tmp = uptime_file(v) + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(f"{s:.2f} {s * max(1, int(v['cpu'] or 1)) * 0.9:.2f}\n")
+        os.replace(tmp, uptime_file(v))
+    except OSError:
+        pass
+
+
+def _reset_uptime_sync(v):
+    """Uptime starts now (called when the VPS has finished being created)."""
+    try:
+        open(f"{vdir(v)}/started", "w").write(now().strftime("%Y-%m-%dT%H:%M:%S"))
+    except OSError:
+        pass
+    _write_uptime(v)
 
 
 def penv(v):
@@ -322,7 +467,10 @@ print_info() {
 """
 
 
-def _neofetch_sync(r):
+_FF_UPTIME = ('{"type": "command", "key": "Uptime", "text": "awk \'{s=int($1); printf \\"%d days, %d hours, %d mins\\", s/86400, s%86400/3600, s%3600/60}\' /proc/uptime"}')
+
+
+def _neofetch_sync(r, dedi=False):
     """neofetch/fastfetch would show the real hypervisor (KVM/QEMU) as 'Host' - show the brand instead."""
     d = f"{r}/root/.config/neofetch"
     f = f"{d}/config.conf"
@@ -330,7 +478,10 @@ def _neofetch_sync(r):
         if os.path.exists(f) and "klyrocloud-managed" not in open(f, errors="replace").read():
             return                                   # the user made their own config: leave it alone
         os.makedirs(d, exist_ok=True)
-        open(f, "w").write(NEOFETCH_CONF.replace("@HOST@", HOST_NAME.replace('"', "")))
+        conf = NEOFETCH_CONF.replace("@HOST@", HOST_NAME.replace('"', ""))
+        if dedi:
+            conf = conf.replace('    info "Memory" memory\n', '    info "Memory" memory\n    info "Disk" disk\n')
+        open(f, "w").write(conf)
     except OSError:
         pass
     try:
@@ -338,7 +489,7 @@ def _neofetch_sync(r):
         if not os.path.exists(ff) or "klyrocloud-managed" in open(ff, errors="replace").read():
             os.makedirs(f"{r}/root/.config/fastfetch", exist_ok=True)
             open(ff, "w").write('// klyrocloud-managed\n{\n  "modules": ["title", "separator", "os", {"type": "custom", "key": "Host", "format": "' + HOST_NAME.replace('"', "") + '"}, '
-                                '"kernel", "uptime", "packages", "shell", "terminal", "cpu", "gpu", "memory"]\n}\n')
+                                '"kernel", ' + _FF_UPTIME + ', "packages", "shell", "terminal", "cpu", "gpu", "memory"]\n}\n')
     except OSError:
         pass
 
@@ -365,8 +516,81 @@ def _identity_sync(v):
         txt = ""
     for b_, e_ in ((IDENT_BEGIN, IDENT_END), OLD_IDENT, OLD_IDENT2):
         txt = re.sub(re.escape(b_) + r".*?" + re.escape(e_) + r"\n?", "", txt, flags=re.S)
+    # "bash: lesspipe: command not found": the image's .bashrc calls lesspipe, which only exists once `less` is installed.
+    # Guard every unguarded call, and keep a do-nothing stub on PATH until the real one is there.
+    txt = \
+        "\n".join(l if (l.lstrip().startswith("#") or "lesspipe" not in l or "command -v lesspipe" in l or "[ -x /usr/bin/lesspipe ]" in l)
+                   else "command -v lesspipe >/dev/null 2>&1 && " + l.strip() for l in txt.split("\n"))
     open(rc, "w").write(txt.rstrip("\n") + "\n" + block)
-    _neofetch_sync(r)
+    stub = f"{r}/usr/local/bin/lesspipe"
+    if os.path.exists(f"{r}/usr/bin/lesspipe"):
+        if os.path.lexists(stub):
+            os.remove(stub)                          # the real lesspipe is installed now: drop the stub
+    elif not os.path.lexists(stub):
+        open(stub, "w").write("#!/bin/sh\nexit 0\n")
+        os.chmod(stub, 0o755)
+    _apt_tune_sync(r)
+    _neofetch_sync(r, is_dedi(v))
+    _dedi_setup_sync(v)
+
+
+DPKG_WRAPPER = r"""#!/bin/sh
+# klyrocloud-managed: dpkg wrapper for proot.
+# A few packages (fonts, ghostscript, man-db ...) run post-install scripts that need real kernel features proot does not
+# have, so dpkg ends with "Sub-process /usr/bin/dpkg returned an error code (1)". When that happens this wrapper skips
+# the failing script of the half-configured package(s), finishes the configuration and reports success.
+REAL=/usr/bin/dpkg
+"$REAL" "$@"
+rc=$?
+[ "$rc" -eq 0 ] && exit 0
+case " $* " in
+  *" --configure "*|*" --unpack "*|*" -i "*|*" --install "*|*" --triggers-only "*|*" --pending "*) ;;
+  *) exit "$rc" ;;
+esac
+[ -n "$KC_DPKG_HEAL" ] && exit "$rc"
+export KC_DPKG_HEAL=1
+tries=0
+healed=0
+while [ "$tries" -lt 6 ]; do
+  tries=$((tries + 1))
+  bad=$(dpkg-query --admindir="${KC_ADMINDIR:-/var/lib/dpkg}" -W -f='${db:Status-Abbrev}\t${Package}\n' 2>/dev/null |
+        awk -F'\t' '{ s = substr($1, 2, 1) } s == "F" || s == "U" || s == "H" || s == "W" || s == "T" { print $2 }')
+  if [ -z "$bad" ]; then
+    [ "$healed" -eq 1 ] && { echo "note: a post-install script failed under proot and was skipped" >&2; exit 0; }
+    exit "$rc"                                   # nothing half-configured: this is a different failure, report it as is
+  fi
+  healed=1
+  for p in $bad; do
+    for f in "${KC_ADMINDIR:-/var/lib/dpkg}/info/$p".postinst "${KC_ADMINDIR:-/var/lib/dpkg}/info/$p":*.postinst \
+             "${KC_ADMINDIR:-/var/lib/dpkg}/info/$p".prerm "${KC_ADMINDIR:-/var/lib/dpkg}/info/$p":*.prerm \
+             "${KC_ADMINDIR:-/var/lib/dpkg}/info/$p".postrm "${KC_ADMINDIR:-/var/lib/dpkg}/info/$p":*.postrm; do
+      [ -f "$f" ] || continue
+      [ -f "$f.kc-orig" ] || cp -p "$f" "$f.kc-orig"
+      printf '#!/bin/sh\nexit 0\n' > "$f"
+      chmod 755 "$f"
+    done
+  done
+  "$REAL" --admindir="${KC_ADMINDIR:-/var/lib/dpkg}" --force-confdef --force-confold --configure -a >/dev/null 2>&1
+done
+exit "$rc"
+"""
+
+
+def _apt_tune_sync(r):
+    """apt/dpkg inside proot: no 'recommended' extras (neofetch pulls in ghostscript/imagemagick...) + a dpkg that survives
+    post-install scripts which proot cannot run ('E: Sub-process /usr/bin/dpkg returned an error code (1)')."""
+    try:
+        os.makedirs(f"{r}/etc/apt/apt.conf.d", exist_ok=True)
+        os.makedirs(f"{r}/usr/local/bin", exist_ok=True)
+        w = f"{r}/usr/local/bin/dpkg"
+        if os.path.lexists(w):
+            os.remove(w)
+        open(w, "w").write(DPKG_WRAPPER)
+        os.chmod(w, 0o755)
+        open(f"{r}/etc/apt/apt.conf.d/98proot-tune", "w").write(
+            'APT::Install-Recommends "false";\nAPT::Install-Suggests "false";\nDir::Bin::dpkg "/usr/local/bin/dpkg";\n')
+    except OSError:
+        pass
 
 
 def _heal_dpkg_sync(v):
@@ -449,7 +673,7 @@ heal() {
 }
 heal
 APT="apt-get -y -qq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o APT::Install-Recommends=false -o Acquire::Languages=none -o Acquire::Retries=3"
-PKGS="ca-certificates curl wget sudo nano git tmux procps iputils-ping net-tools bsdutils"
+PKGS="ca-certificates curl wget sudo nano less git tmux procps iputils-ping net-tools bsdutils"
 {
   heal
   apt-get update -qq || apt-get update -qq
@@ -470,6 +694,8 @@ PKGS="ca-certificates curl wget sudo nano git tmux procps iputils-ping net-tools
     done
   fi
   heal
+  apt-get clean
+  rm -rf /var/lib/apt/lists/*     # drop the package index: users run "apt update" themselves
 } >>"$LOG" 2>&1
 grep -h '^SETUP_FAILED:' "$LOG" >&2
 exit 0
@@ -525,6 +751,7 @@ async def start_vps(v):
         raise RuntimeError("VPS files are missing - use Reinstall.")
     os.makedirs(f"{vdir(v)}/tmp", exist_ok=True)
     open(f"{vdir(v)}/started", "w").write(now().strftime("%Y-%m-%dT%H:%M:%S"))
+    _write_uptime(v)
     logf = open(f"{vdir(v)}/proot.log", "ab")
     p = await asyncio.create_subprocess_exec(*proot_cmd(v, "/bin/sleep", "infinity", kill_on_exit=True), env=penv(v),
                                              stdin=asyncio.subprocess.DEVNULL, stdout=logf, stderr=logf, start_new_session=True)
@@ -570,6 +797,50 @@ def _setup_warning(v, rc, stderr):
     return msg + "\nFull log: `/tmp/setup.log` inside the VPS."
 
 
+# ── ready-made templates: apt runs only for the first VPS of each Ubuntu version, later ones just unpack the result ──
+def _template_path(ver):
+    key = hashlib.sha256(SETUP_SH.encode()).hexdigest()[:10]     # a changed package list builds a new template
+    return f"{DISK_DIR}/cache/template-{ver}-{ARCH}-{key}.tar.gz"
+
+
+def _flatten_l2s(r):
+    """proot --link2symlink fakes hard links with symlinks holding this VPS's host path. A copy of the rootfs would
+    point back into this VPS, so turn them into real files first."""
+    links, helpers = [], []
+    for d, dirs, files in os.walk(r):
+        for name in dirs + files:
+            p = f"{d}/{name}"
+            if name.startswith(".l2s."):
+                helpers.append(p)
+            elif os.path.islink(p) and os.path.basename(os.readlink(p)).startswith(".l2s."):
+                links.append(p)
+    for p in links:
+        real = os.path.realpath(p)
+        if os.path.isfile(real):
+            os.remove(p)
+            shutil.copy2(real, p)
+    for p in helpers:
+        os.remove(p)
+
+
+def _save_template_sync(v, ver):
+    """Save a freshly set up (never started, so no user data) rootfs as the template."""
+    dest = _template_path(ver)
+    part = f"{dest}.{v['id']}.part"
+    try:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        _flatten_l2s(rootfs(v))
+        with tarfile.open(part, "w:gz", compresslevel=1) as t:
+            t.add(rootfs(v), arcname=".",
+                  filter=lambda m: None if m.name.startswith(("./tmp/", "./dev/", "./proc/", "./sys/")) else m)
+        os.replace(part, dest)
+        log.info("saved VPS template %s", dest)
+    except Exception:
+        log.warning("could not save the VPS template (the next VPS will be set up the slow way)", exc_info=True)
+        if os.path.exists(part):
+            os.remove(part)
+
+
 async def provision(v, progress, fresh=True):
     """Download Ubuntu rootfs, unpack, configure, start and install tools. Returns a warning string or ''."""
     if not fresh:
@@ -577,7 +848,9 @@ async def provision(v, progress, fresh=True):
         await destroy(v)
     ver = v["image"].split(":")[1]
     await progress(f"📥 Getting Ubuntu {ver} rootfs (first time downloads it)…")
-    tarball = await asyncio.to_thread(_fetch_tar_sync, ver)
+    template = _template_path(ver)
+    ready = os.path.isfile(template)
+    tarball = template if ready else await asyncio.to_thread(_fetch_tar_sync, ver)
     await progress("📦 Unpacking system…")
     os.makedirs(rootfs(v), exist_ok=True)
     rc, _, e = await run("tar", "--exclude=./dev/*", "--exclude=dev/*", "-xzf", tarball, "-C", rootfs(v), timeout=900)
@@ -586,15 +859,20 @@ async def provision(v, progress, fresh=True):
     await asyncio.to_thread(_configure_sync, v)
     ex("UPDATE vps SET mode='proot' WHERE id=?", v["id"])
     v = get_vps(v["id"])
-    await progress("⚙️ Installing packages & SSHX (can take a few minutes under proot)…")
+    await progress("⚙️ Finishing setup…" if ready else "⚙️ Installing packages & SSHX (first VPS only, takes a few minutes)…")
     sshx_t = asyncio.create_task(asyncio.to_thread(_ensure_sshx_sync, v))        # SSHX copied from the host cache while apt runs
-    rc, _, e = await run(*proot_cmd(v, "/bin/bash", "-c", SETUP_SH, kill_on_exit=True), timeout=1500, env=penv(v))
+    rc, e = 0, ""
+    if not ready:
+        rc, _, e = await run(*proot_cmd(v, "/bin/bash", "-c", SETUP_SH, kill_on_exit=True), timeout=1500, env=penv(v))
     try:
         await sshx_t
     except Exception:
         log.warning("sshx pre-install failed (it will be retried on first use)", exc_info=True)
+    if not ready and rc == 0 and "SETUP_FAILED:" not in (e or ""):
+        await asyncio.to_thread(_save_template_sync, v, ver)
     await start_vps(v)
-    return await asyncio.to_thread(_setup_warning, v, rc, e)
+    await asyncio.to_thread(_reset_uptime_sync, v)          # creation is complete -> the VPS uptime starts NOW
+    return "" if ready else await asyncio.to_thread(_setup_warning, v, rc, e)
 
 
 async def lifecycle(v, action):
@@ -918,14 +1196,10 @@ async def console_link(v):
 
 
 # ───────────────────────────── animated GIF assets ─────────────────────────────
-# Generated once with Pillow into ./assets (set ASSET_DIR to move it). Drop your own banner.gif / online.gif ...
+# Generated once with Pillow into ./assets (set ASSET_DIR to move it). Drop your own online.gif / success.gif ...
 # into that folder and the bot uses yours instead. No Pillow? The bot still works, just without the GIFs.
 ASSET_DIR = os.getenv("ASSET_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets"))
-GIF_NAMES = ("banner", "online", "offline", "missing", "loading", "success")
-FONT_CANDIDATES = [os.getenv("BRAND_FONT", ""),
-                   "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
-                   "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-                   "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf", "/Library/Fonts/Arial Bold.ttf", "C:\\Windows\\Fonts\\arialbd.ttf"]
+GIF_NAMES = ("online", "success")        # the only two GIFs the bot uses: hosting radar + tick
 
 
 def gif_path(name):
@@ -945,7 +1219,7 @@ def _make_assets():
     if all(gif_exists(n) for n in GIF_NAMES):
         return
     try:
-        from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+        from PIL import Image, ImageDraw
     except ImportError:
         log.warning("Pillow is not installed -> animated GIFs are off. Run: pip install pillow")
         return
@@ -957,34 +1231,6 @@ def _make_assets():
     def mix(a, b, t):
         t = min(max(t, 0.0), 1.0)
         return tuple(int(a[k] + (b[k] - a[k]) * t) for k in range(3))
-
-    def font(size):
-        for p in FONT_CANDIDATES:
-            if p and os.path.isfile(p):
-                try:
-                    return ImageFont.truetype(p, size)
-                except Exception:
-                    pass
-        try:
-            return ImageFont.load_default(size)        # Pillow >= 10.1 ships a scalable font
-        except TypeError:
-            return None
-
-    def text_mask(txt, size, tracking=0):
-        fnt = font(size)
-        if fnt is None:                                # very old Pillow: scale the tiny bitmap font up
-            base = Image.new("L", (len(txt) * 8 + 4, 14), 0)
-            ImageDraw.Draw(base).text((2, 0), txt, fill=255)
-            k = size / 11.0
-            m = base.resize((int(base.width * k), int(base.height * k)), RS.BICUBIC)
-        else:
-            widths = [fnt.getlength(c) for c in txt]
-            m = Image.new("L", (int(sum(widths) + tracking * len(txt)) + 8, int(size * 1.6)), 0)
-            d, x = ImageDraw.Draw(m), 4
-            for c, cw in zip(txt, widths):
-                d.text((x, 2), c, font=fnt, fill=255)
-                x += cw + tracking
-        return m.crop(m.getbbox() or (0, 0, 1, 1))
 
     def save(frames, name, ms):
         frames[0].save(gif_path(name), save_all=True, append_images=frames[1:], duration=ms, loop=0, disposal=1)
@@ -1031,20 +1277,6 @@ def _make_assets():
             frames.append(im.resize((128, 128), RS.LANCZOS))
         save(frames, name, ms)
 
-    def loader():
-        S, W, N = 3, 128 * 3, 12
-        c, frames = W // 2, []
-        for k in range(N):
-            im = Image.new("RGB", (W, W), BG)
-            d = ImageDraw.Draw(im)
-            for n in range(12):
-                a = 1 - ((k - n) % 12) / 12.0
-                ang = 2 * math.pi * n / 12 - math.pi / 2
-                x, y, r = c + 38 * S * math.cos(ang), c + 38 * S * math.sin(ang), (2.4 + 3.6 * a) * S
-                d.ellipse([x - r, y - r, x + r, y + r], fill=mix(BG, LIME_C, 0.1 + 0.9 * a ** 1.4))
-            frames.append(im.resize((128, 128), RS.LANCZOS))
-        save(frames, "loading", 70)
-
     def success():
         S, W, N = 3, 128 * 3, 34
         c, frames, dur = W // 2, [], []
@@ -1077,62 +1309,107 @@ def _make_assets():
             dur.append(900 if k == N - 1 else 45)
         save(frames, "success", dur)
 
-    # ---------- 720x180 animated brand banner ----------
-    def banner():
-        W, H, N = 720, 180, 30
-        word = text_mask(BRAND.upper(), 78, 11)
-        sub = text_mask("VPS   •   CLOUD   •   HOSTING", 19, 5)
-        pill = text_mask("ONLINE", 15, 3)
-        x0, y0 = (W - word.width) // 2, 36
-        full = Image.new("L", (W, H), 0)
-        full.paste(word, (x0, y0))
-        glow = full.filter(ImageFilter.GaussianBlur(11))
-        sx = (W - sub.width) // 2
-        frames = []
-        for k in range(N):
-            t = k / N
-            im = Image.new("RGB", (W, H), BG)
-            d = ImageDraw.Draw(im)
-            bx = int(-120 + t * (W + 240))                      # scan beam with trailing glow
-            for j in range(110):
-                a = (1 - j / 110) ** 2 * 0.2
-                d.line([bx - j, 0, bx - j, H], fill=mix(BG, LIME_C, a))
-            off = int(t * 30)                                    # drifting grid
-            for x in range(-30 + off, W, 30):
-                d.line([x, 0, x, H], fill=(20, 24, 14))
-            for y in range(0, H, 30):
-                d.line([0, y, W, y], fill=(20, 24, 14))
-            pulse = 0.5 + 0.5 * math.sin(t * 2 * math.pi)
-            im.paste(LIME_C, mask=glow.point(lambda v, p=pulse: int(v * (0.22 + 0.18 * p))))
-            im.paste(LIME_C, mask=full)
-            hl = Image.new("L", (W, H), 0)                       # shimmer sweep over the wordmark
-            hx = int(-160 + t * (W + 320))
-            ImageDraw.Draw(hl).polygon([(hx, 0), (hx + 70, 0), (hx + 30, H), (hx - 40, H)], fill=255)
-            hl = hl.filter(ImageFilter.GaussianBlur(12))
-            im.paste(PALE, mask=ImageChops.multiply(full, hl))
-            im.paste(GRAY_C, (sx, 128), sub)                     # subtitle + blinking cursor
-            if k % 10 < 6:
-                d.rectangle([sx + sub.width + 8, 128, sx + sub.width + 12, 128 + sub.height], fill=LIME_C)
-            for cx, cy, dx, dy in ((14, 14, 1, 1), (W - 14, 14, -1, 1), (14, H - 14, 1, -1), (W - 14, H - 14, -1, -1)):
-                d.line([cx, cy, cx + 22 * dx, cy], fill=LIME_C, width=2)
-                d.line([cx, cy, cx, cy + 22 * dy], fill=LIME_C, width=2)
-            dot = mix(BG, LIME_C, 0.35 + 0.65 * pulse)           # ONLINE pill, top-right
-            px = W - 52 - pill.width
-            d.ellipse([px - 17, 26, px - 8, 35], fill=dot)
-            im.paste(mix(BG, LIME_C, 0.9), (px, 24), pill)
-            frames.append(im.quantize(colors=64, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE) if hasattr(Image, "Quantize") else im)
-        save(frames, "banner", 70)
-
-    for name, fn in (("banner", banner), ("online", lambda: tile("online", "online", LIME_C, 24, 60)),
-                     ("offline", lambda: tile("offline", "offline", RED_C, 30, 80)),
-                     ("missing", lambda: tile("missing", "missing", GRAY_C, 30, 80)),
-                     ("loading", loader), ("success", success)):
+    for name, fn in (("online", lambda: tile("online", "online", LIME_C, 24, 60)), ("success", success)):
         if not gif_exists(name):
             try:
                 fn()
                 log.info("generated assets/%s.gif", name)
             except Exception:
                 log.exception("could not generate %s.gif", name)
+
+
+# ───────────────────────────── animated icons (custom animated emoji) ─────────────────────────────
+# Every emoji the bot shows - in embeds, buttons and dropdowns - is swapped for a custom ANIMATED Discord emoji drawn
+# by icon_art.py (lime / teal brand style). The bot makes them itself on the first start and uploads them as
+# *application emojis* (they belong to the bot, so they work in every server and in DMs); later starts re-use them.
+# No Pillow / no icon_art.py / old discord.py? The bot still works and simply shows the normal static emoji.
+try:
+    import icon_art
+    ICON_CPS = list(icon_art.ICONS)
+    ICON_PREFIX = icon_art.VERSION + "_"
+except Exception:
+    icon_art, ICON_CPS, ICON_PREFIX = None, [], "jz_"
+ICONS = {}                         # first code point (hex) -> "<a:jz1_xxxx:id>", filled by load_icons()
+_ICON_RE = re.compile("[" + "".join(chr(int(cp, 16)) for cp in ICON_CPS) + "]\ufe0f?") if ICON_CPS else re.compile(r"(?!)")
+_CODE_RE = re.compile(r"(```.*?```|`[^`\n]*`)", re.S)        # custom emoji do not render inside code - leave those alone
+
+
+async def load_icons():
+    """Make sure every animated icon exists as an application emoji, then remember its <a:name:id>."""
+    if not icon_art:
+        log.warning("icon_art.py / Pillow not available -> normal emoji are used. Keep icon_art.py next to the bot and run: pip install pillow")
+        return
+    if not hasattr(bot, "create_application_emoji"):
+        log.warning("discord.py is too old for animated icons (needs >= 2.5) -> normal emoji are used. Run: pip install -U discord.py")
+        return
+    try:
+        have = {e.name: e for e in await bot.fetch_application_emojis()}
+    except Exception:
+        log.warning("could not read the bot's emojis -> normal emoji are used", exc_info=True)
+        return
+    for name, e in have.items():                    # icons from an older artwork version: remove them to free the slots
+        if re.fullmatch(r"(kc|jz\d*)_[0-9a-f]{2,6}", name) and not name.startswith(ICON_PREFIX):
+            try:
+                await e.delete()
+            except Exception:
+                pass
+    todo = []
+    for cp in ICON_CPS:
+        e = have.get(ICON_PREFIX + cp)
+        if e is not None and e.animated:
+            ICONS[cp] = str(e)
+        else:
+            todo.append(cp)
+    made = 0
+    for cp in todo:
+        try:
+            data = await asyncio.to_thread(icon_art.gif, cp)
+            ICONS[cp] = str(await bot.create_application_emoji(name=ICON_PREFIX + cp, image=data))
+            made += 1
+            await asyncio.sleep(0.4)                    # be gentle with the rate limit
+        except Exception:
+            log.warning("could not create animated icon %s", cp, exc_info=True)
+    log.info("animated icons: %d ready (%d new)", len(ICONS), made)
+
+
+def emojify(text):
+    """Swap every known emoji in `text` for its animated version (code spans/blocks are left untouched)."""
+    if not text or not ICONS or not isinstance(text, str):
+        return text
+    parts = _CODE_RE.split(text)
+    for i in range(0, len(parts), 2):
+        parts[i] = _ICON_RE.sub(lambda m: ICONS.get(f"{ord(m.group(0)[0]):x}", m.group(0)), parts[i])
+    return "".join(parts)
+
+
+class Embed(discord.Embed):
+    """discord.Embed that shows animated icons: title, description and fields are emojified when the embed is sent.
+    (Discord does not render custom emoji in the footer / author line, so those keep plain text.)"""
+    def to_dict(self):
+        d = super().to_dict()
+        for k in ("title", "description"):
+            if k in d:
+                d[k] = emojify(d[k])
+        if d.get("fields"):
+            d["fields"] = [dict(f, name=emojify(f.get("name")), value=emojify(f.get("value"))) for f in d["fields"]]
+        return d
+
+
+def animate_view(view):
+    """Give every button / dropdown option of `view` its animated emoji (call at the end of the view's __init__)."""
+    def swap(em):
+        if em is None or getattr(em, "id", None) is not None or not ICONS:
+            return em
+        m = _ICON_RE.match(em.name or "")
+        return discord.PartialEmoji.from_str(ICONS[f"{ord(m.group(0)[0]):x}"]) if m and f"{ord(m.group(0)[0]):x}" in ICONS else em
+    for c in view.children:
+        if isinstance(c, discord.ui.Button):
+            c.emoji = swap(c.emoji)
+        elif isinstance(c, discord.ui.Select):
+            for o in c.options:
+                o.emoji = swap(o.emoji)
+    return view
+
 
 
 # ───────────────────────────── theme & formatting ─────────────────────────────
@@ -1234,7 +1511,7 @@ def brand(e):
 def card(kind, title, text="", chrome=True):
     color = {"ok": LIME, "err": RED, "warn": AMBER, "info": LIME}[kind]
     icon = {"ok": "✅", "err": "❌", "warn": "⚠️", "info": "◈"}[kind]
-    e = discord.Embed(title=f"{icon}  {title}" if title else None, description=text or None, color=color)
+    e = Embed(title=f"{icon}  {title}" if title else None, description=text or None, color=color)
     return brand(e) if chrome else e
 
 
@@ -1341,11 +1618,11 @@ async def build_panel(v, frame=None):
     live = frame is not None
     f = frame or 0
     color = {"running": (LIME, LIME2)[f % 2], "missing": GRAY}.get(st, RED)
-    e = discord.Embed(color=color)
+    e = Embed(color=color)
     e.title = f"{SPIN[f % len(SPIN)] if live else '◈'}  VPS #{vps_number(v)}  •  {v['id']}"
     badge = {"running": "🟢 **ONLINE**", "missing": "⚠️ **FILES MISSING**"}.get(st, "🔴 **OFFLINE**")
     if live:
-        badge += f"　{'🔵' if f % 2 == 0 else '⚫'} **LIVE** `{LIVE_INTERVAL}s`"
+        badge += f"　🔵 **LIVE** `{LIVE_INTERVAL}s`"
     up = "—"
     ram_t = v["ram"] * 1024
     if st == "running":
@@ -1472,7 +1749,7 @@ def build_dashboard():
     f = TICK
     t, c, r, x = FLEET["total"], FLEET["cap"], FLEET["running"], FLEET["expired"]
     free = max(c - t, 0)
-    e = discord.Embed(title=f"{SPIN[f % len(SPIN)]}  {BRAND} • Live Dashboard", color=(LIME, LIME2)[f % 2])
+    e = Embed(title=f"{SPIN[f % len(SPIN)]}  {BRAND} • Live Dashboard", color=(LIME, LIME2)[f % 2])
     rows = [f"INSTANCES {bar(t / c * 100 if c else 0, 12, f)} {t}/{c}",
             f"ONLINE    {bar(r / t * 100 if t else 0, 12, f)} {r}",
             f"EXPIRED   {bar(x / t * 100 if t else 0, 12)} {x}"]
@@ -1483,7 +1760,7 @@ def build_dashboard():
         rows.append(f"HOST RAM  {bar(hm[0] / hm[1] * 100, 12, f)} {hm[0]:.1f}/{hm[1]:.1f}G")
     if hd:
         rows.append(f"HOST DISK {bar(hd[0] / hd[1] * 100, 12)} {hd[0]:.0f}/{hd[1]:.0f}G")
-    e.description = (f"{'🔴' if f % 2 == 0 else '⚫'} **LIVE** • updates every second\n```\n" + "\n".join(rows) + "\n```")
+    e.description = (f"🔴 **LIVE** • updates every second\n```\n" + "\n".join(rows) + "\n```")
     hu, ld = host_uptime(), host_load()
     e.add_field(name="🟢 Active", value=f"`{r}` running", inline=True)
     e.add_field(name="📦 Remaining", value=f"`{free}` free slots", inline=True)
@@ -1542,6 +1819,7 @@ class Picker(discord.ui.View):
         self.sel = discord.ui.Select(placeholder=placeholder, options=options[:25])
         self.sel.callback = self.cb
         self.add_item(self.sel)
+        animate_view(self)
 
     async def interaction_check(self, i):
         if i.user.id == self.user_id:
@@ -1580,7 +1858,7 @@ def confirm_options(yes):
 def setup_card(title, text, spec):
     """One clean 'new VPS' card: the plan on top, the current question below."""
     owner, ram, cpu, disk, days = spec
-    e = discord.Embed(title=title, description=text, color=LIME)
+    e = Embed(title=title, description=text, color=LIME)
     e.add_field(name="Owner", value=owner.mention, inline=True)
     e.add_field(name="Plan", value=f"`{ram} GB` RAM\n`{cpu}` vCPU\n`{disk} GB` SSD", inline=True)
     e.add_field(name="Duration", value=f"`{days} days`" if days else "`No expiry`", inline=True)
@@ -1639,7 +1917,7 @@ class Progress:
         self.t0, self.frame, self.msg, self.task, self.gif = time.time(), 0, None, None, False
 
     def embed(self):
-        e = discord.Embed(title=f"{SPIN[self.frame % len(SPIN)]}  {self.title}", color=(LIME, LIME2)[self.frame % 2])
+        e = Embed(title=f"{SPIN[self.frame % len(SPIN)]}  {self.title}", color=(LIME, LIME2)[self.frame % 2])
         pct = (self.step - 0.5) / self.steps * 100 if self.step else 0
         el = int(time.time() - self.t0)
         e.description = (f"**{self.text}**\n```\n{bar(pct, 20, self.frame)}  step {self.step}/{self.steps}\n```"
@@ -1706,7 +1984,7 @@ async def apply_edit(v, ram, cpu, disk, add_days=0):
     return notes
 
 
-async def deploy_flow(ctx, owner, ram, cpu, disk, free=False, days=None):
+async def deploy_flow(ctx, owner, ram, cpu, disk, free=False, days=None, dedi=False):
     if not is_admin(owner):
         lim, cnt = user_limit(owner.id), user_count(owner.id)
         if cnt >= lim:
@@ -1725,6 +2003,8 @@ async def deploy_flow(ctx, owner, ram, cpu, disk, free=False, days=None):
     ex("INSERT INTO vps(id,owner,node_id,image,ram,cpu,disk,created,expires,free,hostname) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
        vid, owner.id, node_id, image, ram, cpu, disk, now().isoformat(), exp, 1 if free else 0,
        make_hostname(owner.name, vid))
+    if dedi:
+        ex("UPDATE vps SET dedi=1 WHERE id=?", vid)
     v = get_vps(vid)
     prog = Progress("Creating your VPS", 3)
     await prog.start(ctx.send)
@@ -1739,14 +2019,15 @@ async def deploy_flow(ctx, owner, ram, cpu, disk, free=False, days=None):
     poke()
     v = get_vps(vid)
     # ---- full details + control panel go to the OWNER'S DM ----
-    det = discord.Embed(title="🌟  Your VPS is ready", color=LIME)
+    det = Embed(title="🌟  Your VPS is ready", color=LIME)
     det.add_field(name="👤 Owner", value=owner.mention, inline=True)
     det.add_field(name="🆔 VPS", value=f"#{vps_number(v)} • `{vid}`", inline=True)
     det.add_field(name="🏷️ Hostname", value=f"`{hostname_of(v)}`", inline=True)
     det.add_field(name="🖧 Node", value=f"`{get_node(v['node_id'])['name']}`", inline=True)
     det.add_field(name="🐧 OS", value=f"`{OS_NAME.get(image, image)}`", inline=True)
     det.add_field(name="📅 Expires", value=exp_rel(v), inline=True)
-    det.add_field(name="📦 Resources", value=f"```\nRAM   {ram} GB  (shared)\nCPU   {cpu} core{'s' if cpu != 1 else ''}  (shared)\nDISK  {disk} GB  ({v['mode']})\n```", inline=False)
+    kind_ram, kind_cpu = ("plan view", f"pinned to {len(dedi_cores(v))}") if is_dedi(v) else ("shared", "shared")
+    det.add_field(name="📦 Resources", value=f"```\nRAM   {ram} GB  ({kind_ram})\nCPU   {cpu} core{'s' if cpu != 1 else ''}  ({kind_cpu})\nDISK  {disk} GB  ({v['mode']})\n```", inline=False)
     det.add_field(name="🎛️ Control", value=f"Use the buttons below, or `{PREFIX}manage` in any channel the bot can see (or right here in DMs).\n"
                                          f"Press **SSHX** or **Console** to get your terminal – the link is always sent privately here.", inline=False)
     if issues:
@@ -1811,6 +2092,7 @@ class Panel(discord.ui.View):
         if not admin_view:
             self.remove_item(self.b_renew)
             self.remove_item(self.b_edit)
+        animate_view(self)
 
     def start_live(self, message):
         self.message = message
@@ -2045,13 +2327,18 @@ async def on_ready():
                 log.warning("auto-start %s failed: %s", r["id"], ex_)
     if not ADMIN_IDS:
         log.warning("ADMIN_IDS is empty - nobody can use admin commands!")
+    if not ICONS:
+        try:
+            await load_icons()                  # animated emoji icons (first start only: builds + uploads them, ~30s)
+        except Exception:
+            log.exception("animated icons failed - continuing with normal emoji")
     global VIEWS_LOADED
     if not VIEWS_LOADED:   # re-attach DM control panels so their buttons keep working after a restart
         VIEWS_LOADED = True
         for r in q("SELECT id, owner, dm_msg FROM vps WHERE dm_msg IS NOT NULL"):
             bot.add_view(Panel(r["id"], r["owner"], admin_view=is_admin_id(r["owner"]), persistent=True), message_id=r["dm_msg"])
     await refresh_fleet()
-    for t in (expiry_task, fleet_task, presence_task, dash_task):
+    for t in (expiry_task, fleet_task, presence_task, dash_task, uptime_task, dedi_task):
         if not t.is_running():
             t.start()
 
@@ -2067,6 +2354,18 @@ async def on_command_error(ctx, err):
         return await ctx.send(embed=caution("Wrong usage", f"`{PREFIX}{ctx.command.qualified_name} {ctx.command.signature}`"))
     log.exception("command error", exc_info=err)
     await ctx.send(embed=bad("Something went wrong", f"```{str(err)[:300]}```"))
+
+
+def _uptime_all_sync():
+    for r in q("SELECT * FROM vps WHERE up=1"):
+        if os.path.isdir(vdir(r)):
+            _write_uptime(r)
+
+
+@tasks.loop(seconds=3)
+async def uptime_task():
+    """Refresh every running VPS's private /proc/uptime (what `uptime`, neofetch, top ... show inside the VPS)."""
+    await asyncio.to_thread(_uptime_all_sync)
 
 
 @tasks.loop(seconds=3)
@@ -2120,7 +2419,7 @@ async def expiry_task():
 # ───────────────────────────── help menu ─────────────────────────────
 def help_embed(key):
     p = PREFIX
-    e = discord.Embed(color=LIME)
+    e = Embed(color=LIME)
     if key == "users":
         e.title = "👤  User commands"
         e.description = (f"`{p}manage` – your own **live** panel (works in servers and DMs)\n"
@@ -2132,6 +2431,7 @@ def help_embed(key):
     elif key == "admins":
         e.title = "🛠️  Admin commands"
         e.description = (f"`{p}create <ram> <cpu> <storage> @user [days]` – create a VPS of any size\n"
+                         f"`{p}create-dedi <ram> <cpu> <storage> @user [days]` – VPS that shows only its own plan\n"
                          f"`{p}editvps <vps_id> <ram> <cpu> <disk>` – edit a VPS (disk grows live)\n"
                          f"`{p}renew <vps_id> <days>` • `{p}delete-vps @user <vps_id>`\n"
                          f"`{p}purge-protect <vps_id> on|off`\n"
@@ -2171,6 +2471,7 @@ class HelpView(discord.ui.View):
             discord.SelectOption(label="Nodes & dashboard", value="nodes", emoji="📡", description="Capacity and live dashboard")])
         self.sel.callback = self.cb
         self.add_item(self.sel)
+        animate_view(self)
 
     async def interaction_check(self, i):
         if i.user.id == self.user_id:
@@ -2191,7 +2492,7 @@ class HelpView(discord.ui.View):
 
 
 def loading_embed(title, text):
-    e = discord.Embed(title=title, description=text, color=LIME)
+    e = Embed(title=f"⏳  {title}", description=text, color=LIME)
     if gif_exists("loading"):
         e.set_thumbnail(url="attachment://loading.gif")
     return brand(e)
@@ -2246,7 +2547,7 @@ async def ping(ctx):
     ws = ws_ms()
     tests = [("Gateway", ws), ("Discord API", rtt), ("Internet", inet)]
     worst = max((v for _, v in tests if v is not None), default=0)
-    e = discord.Embed(title="Latency report", color=LIME if worst < 200 else AMBER if worst < 350 else RED)
+    e = Embed(title="Latency report", color=LIME if worst < 200 else AMBER if worst < 350 else RED)
     rows = []
     for name, v in tests:
         dot, word = _lat(v)
@@ -2262,7 +2563,7 @@ async def ping(ctx):
 def build_status():
     hu, ld, hm, hd, hc = host_uptime(), host_load(), host_mem(), host_disk(), FLEET.get("cpu")
     t, c, r, x = FLEET["total"], FLEET["cap"], FLEET["running"], FLEET["expired"]
-    e = discord.Embed(title=f"⏱️  {BRAND} Status", color=LIME)
+    e = Embed(title=f"⏱️  {BRAND} Status", color=LIME)
     e.description = f"🟢 **All systems operational**\n```\nINSTANCES {bar(t / c * 100 if c else 0, 12)} {t}/{c}\nONLINE    {bar(r / t * 100 if t else 0, 12)} {r}\n```"
     e.add_field(name="🤖 Bot uptime", value=f"`{dur(time.time() - START_TIME)}`\nsince <t:{int(START_TIME)}:R>", inline=True)
     e.add_field(name="🖧 Host uptime", value=f"`{dur(hu)}`" if hu else "`n/a`", inline=True)
@@ -2311,7 +2612,7 @@ async def uptime(ctx):
 
 
 def _checking_embed(who):
-    e = discord.Embed(title="Checking your VPS…", color=LIME,
+    e = Embed(title="Checking your VPS…", color=LIME,
                       description=f"Looking up the servers linked to {who.mention}.\nThis only takes a moment.")
     if gif_exists("loading"):
         e.set_thumbnail(url="attachment://loading.gif")
@@ -2320,7 +2621,7 @@ def _checking_embed(who):
 
 def _no_vps_embed(who):
     free = get_set("free_enabled", "0") == "1"
-    e = discord.Embed(title="No VPS on this account", color=GRAY,
+    e = Embed(title="No VPS on this account", color=GRAY,
                       description=f"{who.mention}, there is no server linked to you yet.")
     e.add_field(name="How to get one",
                 value=(f"• Run `{PREFIX}deploy` to claim a free VPS\n" if free else "") +
@@ -2392,7 +2693,7 @@ async def list_cmd(ctx, user: discord.User = None):
         shown += 1
     if shown < len(lines):
         text += f"… and **{len(lines) - shown}** more"
-    e = discord.Embed(title=f"🖥️  VPS List  •  {len(rows)}", description=text, color=LIME)
+    e = Embed(title=f"🖥️  VPS List  •  {len(rows)}", description=text, color=LIME)
     if not admin:
         e.add_field(name="📦 Your limit", value=f"`{len(rows)}/{user_limit(ctx.author.id)}` VPS", inline=False)
     await loading_done(lm, brand(e), min_wait=1.0, t0=t0)
@@ -2404,6 +2705,35 @@ async def create(ctx, ram: int, cpu: int, storage: int, user: discord.User, days
     if min(ram, cpu, storage) < 1 or (days is not None and days < 0):
         return await ctx.send(embed=caution("Check your numbers", "RAM, CPU and storage must be at least 1."))
     await deploy_flow(ctx, user, ram, cpu, storage, days=days)
+
+
+@bot.command(name="create-dedi", aliases=["creatededi"])
+@admin_only
+async def create_dedi(ctx, ram: int, cpu: int, storage: int, user: discord.User, days: int = None):
+    if min(ram, cpu, storage) < 1 or (days is not None and days < 0):
+        return await ctx.send(embed=caution("Wrong usage", f"`{PREFIX}create-dedi <ram> <cpu> <storage> @user [days]`"))
+    host = len(os.sched_getaffinity(0))
+    if cpu > host:
+        return await ctx.send(embed=bad("Too many cores", f"This server has **{host}** cores."))
+    await deploy_flow(ctx, user, ram, cpu, storage, days=days, dedi=True)
+
+
+@tasks.loop(seconds=2)
+async def dedi_task():
+    procs = await scan()
+    for v in q("SELECT * FROM vps WHERE dedi=1"):
+        try:
+            if os.path.isdir(rootfs(v)):
+                await asyncio.to_thread(_dedi_write_sync, v, procs.get(cname(v), []))
+                used = DISK_CACHE.get(v["id"], (0, None))
+                if time.time() - used[0] > 60:
+                    rc, o, _ = await run("du", "-sk", rootfs(v), timeout=60)
+                    if o.split()[:1] and o.split()[0].isdigit():
+                        used = DISK_CACHE[v["id"]] = (time.time(), int(o.split()[0]) / 1048576)
+                if used[1] is not None:
+                    _dedi_df_sync(v, used[1])
+        except Exception:
+            log.warning("dedi refresh failed for %s", v["id"], exc_info=True)
 
 
 @bot.command(name="deploy")

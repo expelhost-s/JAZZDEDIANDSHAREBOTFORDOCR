@@ -2903,12 +2903,13 @@ def help_embed(key):
                          f"`{p}create-dedi <ram> <cpu> <storage> @user [days]` – proot VPS that shows only its own plan\n"
                          f"Add **noproot** at the end of either one → a real **Docker** VPS (systemd, Pterodactyl-ready, hard limits)\n"
                          f"`{p}freedeploy proot enable|disable` – should `{p}deploy` make proot or normal Docker VPS\n"
+                         f"`{p}freedeploy dedi enable|disable` – should `{p}deploy` make a dedicated-resource (dedi) VPS\n"
                          f"`{p}editvps <vps_id> <ram> <cpu> <disk>` – edit a VPS (disk grows live)\n"
                          f"`{p}renew <vps_id> <days>` • `{p}delete-vps @user <vps_id>` • `{p}delete-vps-all [@user]` • `{p}delete-vps-all-dm-msg [@user]` (also DMs the users)\n"
                          f"`{p}purge-protect <vps_id> on|off`\n"
                          f"`{p}userlimit @user [n|reset]` • `{p}defaultlimit [n]`\n"
                          f"`{p}slotlimit set|add|remove <n>` – total VPS slots (e.g. `{p}slotlimit set 50`)\n"
-                         f"`{p}freedeploy enable|disable|proot enable|disable|spec <ram> <cpu> <disk>|limit <n>`\n"
+                         f"`{p}freedeploy enable|disable|proot enable|disable|dedi enable|disable|spec <ram> <cpu> <disk>|limit <n>`\n"
                          f"`{p}admin-add @user` • `{p}admin-remove @user` • `{p}admin-list`")
     elif key == "nodes":
         e.title = "🖧  Nodes & dashboard"
@@ -3258,7 +3259,7 @@ async def deploy(ctx):
     if q("SELECT COUNT(*) c FROM vps WHERE owner=? AND free=1", ctx.author.id)[0]["c"] >= limit:
         return await ctx.send(embed=bad("Limit reached", f"You can only deploy {limit} free VPS."))
     await deploy_flow(ctx, ctx.author, int(get_set("free_ram", "2")), int(get_set("free_cpu", "1")), int(get_set("free_disk", "10")), free=True,
-                      noproot=get_set("free_proot", "1") != "1")
+                      dedi=get_set("free_dedi", "0") == "1", noproot=get_set("free_proot", "1") != "1")
 
 
 @bot.group(name="freedeploy", invoke_without_command=True)
@@ -3268,7 +3269,9 @@ async def freedeploy(ctx):
                               f"**Spec:** {get_set('free_ram', '2')} GB RAM • {get_set('free_cpu', '1')} CPU • {get_set('free_disk', '10')} GB disk\n"
                               f"**Limit per user:** {get_set('free_limit', '1')}\n"
                               f"**Free VPS type:** {'🧩 proot' if get_set('free_proot', '1') == '1' else '🐳 normal Docker VPS (no proot)'}  "
-                              f"– change with `{PREFIX}freedeploy proot enable|disable`"))
+                              f"– change with `{PREFIX}freedeploy proot enable|disable`\n"
+                              f"**Dedicated resources (dedi):** {'🟢 enabled' if get_set('free_dedi', '0') == '1' else '🔴 disabled'}  "
+                              f"– change with `{PREFIX}freedeploy dedi enable|disable`"))
 
 
 @freedeploy.command(name="enable")
@@ -3301,6 +3304,27 @@ async def fd_proot(ctx, state: str = ""):
     on = get_set("free_proot", "1") == "1"
     await ctx.send(embed=note("Free deploy • proot", f"**Now:** {'🟢 enabled (proot VPS)' if on else '🔴 disabled (normal Docker VPS)'}\n"
                               f"`{PREFIX}freedeploy proot enable` • `{PREFIX}freedeploy proot disable`"))
+
+
+@freedeploy.command(name="dedi")
+@admin_only
+async def fd_dedi(ctx, state: str = ""):
+    """enable -> `deploy` makes a dedicated-resource VPS (same as create-dedi: sees only its own RAM / CPU / storage)."""
+    st = state.lower()
+    spec = f"{get_set('free_ram', '2')} GB RAM • {get_set('free_cpu', '1')} CPU • {get_set('free_disk', '10')} GB storage"
+    if st in ("enable", "on", "yes", "1"):
+        put_set("free_dedi", "1")
+        return await ctx.send(embed=good("Free deploy: dedi ON",
+                                         f"`{PREFIX}deploy` now creates **dedicated-resource** VPS (like `{PREFIX}create-dedi`).\n"
+                                         f"Each one gets its own **{spec}** and only sees that plan.\n"
+                                         f"Change the size with `{PREFIX}freedeploy spec <ram> <cpu> <disk>`."))
+    if st in ("disable", "off", "no", "0"):
+        put_set("free_dedi", "0")
+        return await ctx.send(embed=good("Free deploy: dedi OFF", f"`{PREFIX}deploy` now creates normal shared-resource VPS."))
+    on = get_set("free_dedi", "0") == "1"
+    await ctx.send(embed=note("Free deploy • dedi", f"**Now:** {'🟢 enabled (dedicated resources)' if on else '🔴 disabled (shared resources)'}\n"
+                              f"**Spec:** {spec}\n"
+                              f"`{PREFIX}freedeploy dedi enable` • `{PREFIX}freedeploy dedi disable`"))
 
 
 @freedeploy.command(name="spec")

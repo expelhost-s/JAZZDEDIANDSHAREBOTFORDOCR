@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """
 Shared VPS Bot
-PROOT edition: runs INSIDE a Docker-container VPS (no docker / LXC / root-on-host needed)
+PROOT + DOCKER edition
 -------------------------------------
-* Every VPS is an Ubuntu 22.04 / 24.04 rootfs run with proot (fake root, no privileges needed).
+* Default VPS = Ubuntu 22.04 / 24.04 rootfs run with proot (fake root, no privileges needed).
+* Add `noproot` to create / create-dedi (or turn off `freedeploy proot`) and the VPS is a REAL Docker container
+  (systemd, real root, nested Docker, hard RAM/CPU limits) - that is the one to use for Pterodactyl, Docker, etc.
+  Needs the `docker` CLI + a reachable Docker daemon on the machine the bot runs on (no LXC / LXD).
 * RAM + CPU are shared with the host. Disk is a SOFT quota (shown on the panel, not hard-enforced).
 * Needs: python3, proot (apt install proot), curl/tar. Token from .env -> DISCORD_TOKEN=...
 * VPS processes survive bot restarts; the bot auto-starts VPS after the host/container restarts.
@@ -29,6 +32,10 @@ BANNER = os.getenv("BRAND_BANNER_URL", "")
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 EXPIRY_DAYS = int(os.getenv("EXPIRY_DAYS", "30"))          # 0 = never expires
 PROOT = os.getenv("PROOT_BIN", "proot")
+DOCKER = os.getenv("DOCKER_BIN", "docker")
+# base images for noproot (real Docker) VPS: Ubuntu with systemd as PID 1. Override with NP_IMAGE_2204 / NP_IMAGE_2404.
+NP_IMAGES = {"22.04": os.getenv("NP_IMAGE_2204", "jrei/systemd-ubuntu:22.04"),
+             "24.04": os.getenv("NP_IMAGE_2404", "jrei/systemd-ubuntu:24.04")}
 LIVE_INTERVAL = max(1, int(os.getenv("LIVE_INTERVAL", "1")))   # seconds between live panel refreshes
 DEFAULT_LIMIT = int(os.getenv("DEFAULT_VPS_LIMIT", "3"))       # default max VPS per user (admins exempt)
 DISK_DIR = os.getenv("DISK_DIR", "/var/lib/vpsbot")
@@ -92,6 +99,10 @@ except sqlite3.OperationalError:
     pass
 try:  # 1 = created with create-dedi: the VPS sees only its own plan and usage
     db.execute("ALTER TABLE vps ADD COLUMN dedi INTEGER DEFAULT 0")
+except sqlite3.OperationalError:
+    pass
+try:  # 'proot' (default) or 'docker' (= created with noproot: a real Docker container)
+    db.execute("ALTER TABLE vps ADD COLUMN runtime TEXT DEFAULT 'proot'")
 except sqlite3.OperationalError:
     pass
 if not db.execute("SELECT 1 FROM nodes").fetchone():
@@ -160,6 +171,15 @@ def is_admin(user):
 
 admin_only = commands.check(lambda ctx: is_admin(ctx.author))
 
+def is_np(v):
+    """True for a noproot VPS = a real Docker container (no proot involved)."""
+    return "runtime" in v.keys() and v["runtime"] == "docker"
+
+
+def rt_name(v):
+    return "Docker" if is_np(v) else "PRoot"
+
+
 # ───────────────────────────── proot helpers ─────────────────────────────
 async def run(*args, timeout=120, env=None):
     p = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env)
@@ -218,23 +238,33 @@ def dedi_cores(v):
     return [host[(start + i) % len(host)] for i in range(n)]
 
 
-def _put(path, text):
+def _put(path, text, inplace=False):
+    """Atomic write. inplace=True keeps the same inode - needed for files that are bind-mounted into a Docker container."""
+    if inplace and os.path.exists(path):
+        with open(path, "r+") as f:
+            f.seek(0)
+            f.write(text)
+            f.truncate()
+        return
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
         f.write(text)
     os.replace(tmp, path)
 
 
-def _dedi_write_sync(v, pids=()):
-    """Write this VPS's private /proc files from its plan and its OWN processes only."""
+def _dedi_write_sync(v, pids=(), stats=None):
+    """Write this VPS's private /proc files from its plan and its OWN processes only.
+    stats=(cpu_ticks, rss_bytes) is given for Docker VPS (read from `docker stats`); proot VPS read their own pids."""
     d = f"{vdir(v)}/dedi"
     os.makedirs(d, exist_ok=True)
     n = len(dedi_cores(v))
-    ticks, rss = _stats_sync(pids)
+    inpl = is_np(v)
+    _put_ = lambda p, t: _put(p, t, inpl)
+    ticks, rss = stats if stats is not None else _stats_sync(pids)
     total = int(v["ram"]) * 1048576                                    # kB
     used = min(total, rss // 1024)
     free = total - used
-    _put(f"{d}/meminfo", "".join(f"{k + ':':<16}{x:>10} kB\n" for k, x in (
+    _put_(f"{d}/meminfo", "".join(f"{k + ':':<16}{x:>10} kB\n" for k, x in (
         ("MemTotal", total), ("MemFree", free), ("MemAvailable", free), ("Buffers", 0), ("Cached", 0),
         ("SwapCached", 0), ("Shmem", 0), ("SReclaimable", 0), ("SwapTotal", 0), ("SwapFree", 0))))
 
@@ -248,23 +278,27 @@ def _dedi_write_sync(v, pids=()):
         st[:] = [t, ticks, st[2] + busy / n, st[3] + (cap - busy) / n, busy / (cap / n)]
     busy_j, idle_j = int(st[2]), int(st[3])
     row = f"{busy_j} 0 0 {idle_j} 0 0 0 0 0 0"
-    _put(f"{d}/stat", f"cpu  {busy_j * n} 0 0 {idle_j * n} 0 0 0 0 0 0\n" + "".join(f"cpu{i} {row}\n" for i in range(n))
+    _put_(f"{d}/stat", f"cpu  {busy_j * n} 0 0 {idle_j * n} 0 0 0 0 0 0\n" + "".join(f"cpu{i} {row}\n" for i in range(n))
          + f"intr 0\nctxt 0\nbtime {int(t - uptime_secs(v))}\nprocesses {len(pids)}\nprocs_running 1\nprocs_blocked 0\n")
-    _put(f"{d}/loadavg", f"{st[4]:.2f} {st[4]:.2f} {st[4]:.2f} 1/{max(1, len(pids))} 1\n")
+    _put_(f"{d}/loadavg", f"{st[4]:.2f} {st[4]:.2f} {st[4]:.2f} 1/{max(1, len(pids))} 1\n")
 
     with open("/proc/cpuinfo") as f:
         blocks = [b for b in f.read().split("\n\n") if re.search(r"^processor", b, re.M)]
-    _put(f"{d}/cpuinfo", "".join(re.sub(r"(?m)^(processor\s*:\s*)\d+", rf"\g<1>{i}", blocks[i % len(blocks)]) + "\n\n"
+    _put_(f"{d}/cpuinfo", "".join(re.sub(r"(?m)^(processor\s*:\s*)\d+", rf"\g<1>{i}", blocks[i % len(blocks)]) + "\n\n"
                                  for i in range(n)) if blocks else "".join(f"processor\t: {i}\n\n" for i in range(n)))
     for name in ("online", "present", "possible"):
-        _put(f"{d}/{name}", f"0-{n - 1}\n" if n > 1 else "0\n")
+        _put_(f"{d}/{name}", f"0-{n - 1}\n" if n > 1 else "0\n")
 
 
 def _dedi_df_sync(v, used_gb):
     """`df` (and neofetch's Disk line) show this VPS's own usage against its plan."""
     total = int(v["disk"]) * 1048576
     used = min(total, int(used_gb * 1048576))
-    _put(f"{rootfs(v)}/etc/vps-df", f"{total} {used} {total - used} {used * 100 // total}\n")
+    if is_np(v):
+        os.makedirs(f"{vdir(v)}/dedi", exist_ok=True)
+        _put(f"{vdir(v)}/dedi/vps-df", f"{total} {used} {total - used} {used * 100 // total}\n", True)
+    else:
+        _put(f"{rootfs(v)}/etc/vps-df", f"{total} {used} {total - used} {used * 100 // total}\n")
 
 
 DF_WRAPPER = r"""#!/bin/sh
@@ -302,6 +336,9 @@ def proot_cmd(v, *cmd, kill_on_exit=False):
         _write_uptime(v)
     # the VPS gets its OWN /proc/uptime (time since this VPS started), not the uptime of the machine that hosts the bot
     c += ["-r", rootfs(v), "-b", "/dev", "-b", "/proc", "-b", f"{up}:/proc/uptime", "-b", "/sys"]
+    # A proot VPS shares the HOST's network namespace. If it could open the host's /dev/net/tun, a tailscaled started inside it
+    # would create/replace the host's tailscale0 + routes + UDP port and knock the host's own Tailscale offline. Hide the TUN device.
+    c += ["-b", "/dev/null:/dev/net/tun"]
     if is_dedi(v):
         if not os.path.isfile(f"{vdir(v)}/dedi/possible"):
             _dedi_write_sync(v)
@@ -330,10 +367,7 @@ def _write_uptime(v):
     try:
         s = uptime_secs(v)
         os.makedirs(vdir(v), exist_ok=True)
-        tmp = uptime_file(v) + ".tmp"
-        with open(tmp, "w") as f:
-            f.write(f"{s:.2f} {s * max(1, int(v['cpu'] or 1)) * 0.9:.2f}\n")
-        os.replace(tmp, uptime_file(v))
+        _put(uptime_file(v), f"{s:.2f} {s * max(1, int(v['cpu'] or 1)) * 0.9:.2f}\n", is_np(v))
     except OSError:
         pass
 
@@ -377,10 +411,68 @@ def _scan_sync():
 _SCAN = [0.0, {}]
 
 
+DOCKER_EXISTS = set()       # names of every vps-* Docker container (running or not)
+DOCKER_STATS = {}           # name -> {"cpu": % of one core, "ram": bytes, "t": time}
+NP_TICKS = {}               # vps id -> cpu jiffies integrated from docker stats (feeds the dedi /proc/stat)
+_DOCKER = [0.0, False, ""]  # [checked at, daemon reachable, error text]
+
+
+def has_docker_vps():
+    return bool(q("SELECT 1 FROM vps WHERE runtime='docker' LIMIT 1"))
+
+
+async def docker_ready(max_age=None):
+    """Is the docker CLI installed AND the daemon reachable? (cached: 30s when ok, 8s when not)"""
+    age = (30 if _DOCKER[1] else 8) if max_age is None else max_age
+    if time.time() - _DOCKER[0] < age:
+        return _DOCKER[1]
+    try:
+        rc, o, e = await run(DOCKER, "info", "--format", "{{.ServerVersion}}", timeout=20)
+    except FileNotFoundError:
+        rc, o, e = 1, "", f"the `{DOCKER}` command is not installed on this machine"
+    _DOCKER[:] = [time.time(), rc == 0 and bool(o), "" if rc == 0 else (e or "docker daemon not reachable")[-300:]]
+    return _DOCKER[1]
+
+
+def docker_problem():
+    return _DOCKER[2] or "docker is not available"
+
+
+async def _docker_scan():
+    """({all vps-* container names}, {running name: [init pid]}) via the Docker CLI."""
+    if not await docker_ready():
+        return set(), {}
+    rc, o, _ = await run(DOCKER, "ps", "-aq", "--filter", "label=vpsbot=1", timeout=20)
+    ids = o.split() if rc == 0 else []
+    if not ids:
+        return set(), {}
+    rc, o, _ = await run(DOCKER, "inspect", "--format", "{{.Name}}|{{.State.Running}}|{{.State.Pid}}", *ids, timeout=30)
+    names, running = set(), {}
+    for line in (o.splitlines() if rc == 0 else []):
+        try:
+            nm, up, pid = line.strip().split("|")
+        except ValueError:
+            continue
+        nm = nm.lstrip("/")
+        names.add(nm)
+        if up == "true" and pid.isdigit() and int(pid) > 0:
+            running[nm] = [int(pid)]
+    return names, running
+
+
 async def scan(max_age=1.5):
-    """{vps-container-name: [pids]} for every live VPS process."""
+    """{vps-container-name: [pids]} for every live VPS (proot processes + running Docker containers)."""
     if time.time() - _SCAN[0] > max_age:
-        _SCAN[1] = await asyncio.to_thread(_scan_sync)
+        found = await asyncio.to_thread(_scan_sync)
+        if has_docker_vps():
+            try:
+                names, running = await _docker_scan()
+                DOCKER_EXISTS.clear()
+                DOCKER_EXISTS.update(names)
+                found.update(running)
+            except Exception:
+                log.debug("docker scan failed", exc_info=True)
+        _SCAN[1] = found
         _SCAN[0] = time.time()
     return _SCAN[1]
 
@@ -530,8 +622,38 @@ def _identity_sync(v):
         open(stub, "w").write("#!/bin/sh\nexit 0\n")
         os.chmod(stub, 0o755)
     _apt_tune_sync(r)
+    _tailscale_guard_sync(r)
     _neofetch_sync(r, is_dedi(v))
     _dedi_setup_sync(v)
+
+
+TAILSCALED_WRAPPER = r"""#!/bin/sh
+# klyrocloud-managed: tailscaled for a proot VPS.
+# proot shares the host's network, so kernel TUN mode would fight the host's own Tailscale (same tailscale0, routes, port 41641)
+# and disconnect it. Always run in userspace-networking mode on a random port instead.
+REAL=/usr/sbin/tailscaled
+[ -x "$REAL" ] || REAL=/usr/bin/tailscaled
+mkdir -p /var/lib/tailscale /var/run/tailscale
+a=""
+for x in "$@"; do
+  case "$x" in --tun=*|--port=*|--tun|--port) ;; *) a="$a $x" ;; esac
+done
+# shellcheck disable=SC2086
+exec "$REAL" --tun=userspace-networking --port=0 --state=/var/lib/tailscale/tailscaled.state \
+     --socket=/var/run/tailscale/tailscaled.sock $a
+"""
+
+
+def _tailscale_guard_sync(r):
+    try:
+        os.makedirs(f"{r}/usr/local/sbin", exist_ok=True)
+        w = f"{r}/usr/local/sbin/tailscaled"
+        if os.path.lexists(w):
+            os.remove(w)
+        open(w, "w").write(TAILSCALED_WRAPPER)
+        os.chmod(w, 0o755)
+    except OSError:
+        pass
 
 
 DPKG_WRAPPER = r"""#!/bin/sh
@@ -721,9 +843,234 @@ echo "timed out waiting for sshx" >&2; exit 1
 '''
 
 
+
+# ───────────────────────────── noproot = real Docker container ─────────────────────────────
+# One container per VPS: Ubuntu + systemd as PID 1, real root, hard RAM/CPU limits (docker --memory / --cpus / --cpuset-cpus),
+# its own /var/lib/docker volume so Docker (and Pterodactyl Wings) can run inside. No LXC / LXD involved.
+# NOTE: the containers are --privileged (systemd + nested Docker need it): only give noproot VPS to people you trust.
+SETUP_NP_SH = r"""
+export DEBIAN_FRONTEND=noninteractive
+LOG=/tmp/setup.log
+: >"$LOG"
+APT="apt-get -y -qq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o APT::Install-Recommends=false -o Acquire::Retries=3"
+PKGS="ca-certificates curl wget sudo nano less git tmux procps iputils-ping net-tools bsdutils iproute2 gnupg unzip"
+{
+  apt-get update -qq || apt-get update -qq
+  if ! $APT install $PKGS; then
+    dpkg --configure -a || true
+    $APT -f install || true
+    for p in $PKGS; do $APT install $p || echo "SETUP_FAILED:$p"; done
+  fi
+  apt-get clean
+  rm -rf /var/lib/apt/lists/*
+} >>"$LOG" 2>&1
+grep -h '^SETUP_FAILED:' "$LOG" >&2
+exit 0
+"""
+
+
+def vol_name(v):
+    return f"{cname(v)}-docker"
+
+
+def np_base_image(ver):
+    return NP_IMAGES.get(ver) or f"jrei/systemd-ubuntu:{ver}"
+
+
+def np_template(ver):
+    key = hashlib.sha256((SETUP_NP_SH + np_base_image(ver)).encode()).hexdigest()[:10]   # new package list = new template
+    return f"vpsbot-template:{ver}-{ARCH}-{key}"
+
+
+def dexec(v, *cmd, tty=False):
+    """argv that runs `cmd` inside the VPS: `docker exec` for Docker VPS (use proot_cmd for proot ones)."""
+    a = [DOCKER, "exec"]
+    for k, val in (("HOME", "/root"), ("TERM", "xterm-256color"), ("LANG", "C.UTF-8"), ("DEBIAN_FRONTEND", "noninteractive"),
+                   ("HOSTNAME", hostname_of(v)),
+                   ("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin")):
+        a += ["-e", f"{k}={val}"]
+    return a + ["-w", "/root", cname(v), *cmd]
+
+
+async def _image_exists(tag):
+    rc, _, _ = await run(DOCKER, "image", "inspect", tag, timeout=30)
+    return rc == 0
+
+
+async def _wait_container_ready(v, secs=60):
+    for _ in range(secs * 2):
+        rc, _, _ = await run(*dexec(v, "true"), timeout=15)
+        if rc == 0:
+            return True
+        await asyncio.sleep(0.5)
+    return False
+
+
+def _np_cgroup_args():
+    if os.path.exists("/sys/fs/cgroup/cgroup.controllers"):        # cgroup v2
+        return ["--cgroupns", "private"]
+    return ["--cgroupns", "host", "-v", "/sys/fs/cgroup:/sys/fs/cgroup:rw"]
+
+
+def _np_prepare_sync(v):
+    """Files that get bind-mounted into the container must exist (and keep their inode) before `docker run`."""
+    d = vdir(v)
+    os.makedirs(f"{d}/tmp", exist_ok=True)
+    if not os.path.exists(f"{d}/started"):
+        open(f"{d}/started", "w").write(now().strftime("%Y-%m-%dT%H:%M:%S"))
+    _write_uptime(v)
+    if is_dedi(v):
+        _dedi_write_sync(v, [], (0, 0))
+        _dedi_df_sync(v, 0)
+        w = f"{d}/dedi/df"
+        open(w, "w").write(DF_WRAPPER)
+        os.chmod(w, 0o755)
+
+
+def _np_run_args(v, image, with_size=True):
+    n = cname(v)
+    ram, cpu, host = int(v["ram"]), int(v["cpu"]), len(os.sched_getaffinity(0))
+    a = [DOCKER, "run", "-d", "--name", n, "--hostname", hostname_of(v), "--label", "vpsbot=1", "--label", f"vpsbot.id={v['id']}",
+         "--privileged", "--restart", "unless-stopped", "--stop-signal", "SIGRTMIN+3",
+         "--memory", f"{ram}g", "--memory-swap", f"{ram}g",
+         "--tmpfs", "/run", "--tmpfs", "/run/lock",
+         "-v", f"{vol_name(v)}:/var/lib/docker",
+         "-v", f"{uptime_file(v)}:/proc/uptime:ro"] + _np_cgroup_args()
+    if is_dedi(v):
+        cores = dedi_cores(v)
+        a += ["--cpuset-cpus", ",".join(map(str, cores)), "--cpus", str(len(cores))]
+        for name, target in DEDI_FILES.items():
+            a += ["-v", f"{vdir(v)}/dedi/{name}:{target}:ro"]
+        a += ["-v", f"{vdir(v)}/dedi/df:/usr/local/bin/df:ro", "-v", f"{vdir(v)}/dedi/vps-df:/etc/vps-df:ro"]
+    else:
+        a += ["--cpus", str(max(1, min(cpu, host)))]
+    if with_size:
+        a += ["--storage-opt", f"size={int(v['disk'])}G"]
+    return a + [image]
+
+
+async def _np_create(v, image):
+    """docker run. Returns a note when the disk limit had to be soft. Raises RuntimeError on failure."""
+    await asyncio.to_thread(_np_prepare_sync, v)
+    note_ = ""
+    for with_size in (True, False):
+        rc, o, e = await run(*_np_run_args(v, image, with_size), timeout=300)
+        if rc == 0:
+            if not with_size:
+                note_ = "Disk size is a soft quota here (this Docker storage driver cannot enforce a hard limit)."
+            return note_
+        await run(DOCKER, "rm", "-f", cname(v), timeout=60)
+        if with_size and re.search(r"storage-opt|quota|storage option|backing filesystem", e, re.I):
+            continue
+        break
+    raise RuntimeError(f"docker run failed: {e[-500:]}")
+
+
+async def np_disk_gb(v):
+    """Size of the container's writable layer in GB (cached 45s)."""
+    ts, val = DISK_CACHE.get(v["id"], (0, None))
+    if time.time() - ts > 45:
+        rc, o, _ = await run(DOCKER, "inspect", "-s", "--format", "{{.SizeRw}}", cname(v), timeout=60)
+        if rc == 0 and o.strip().isdigit():
+            val = int(o.strip()) / 1073741824
+        DISK_CACHE[v["id"]] = (time.time(), val)
+    return val
+
+
+_UNITS = {"b": 1, "kb": 1e3, "mb": 1e6, "gb": 1e9, "tb": 1e12, "kib": 1024, "mib": 1048576, "gib": 1073741824, "tib": 1099511627776}
+
+
+def _parse_size(txt):
+    m = re.match(r"\s*([\d.]+)\s*([A-Za-z]+)", txt or "")
+    return float(m.group(1)) * _UNITS.get(m.group(2).lower(), 1) if m else 0.0
+
+
+async def docker_stats_update():
+    """One `docker stats` call for every running container -> DOCKER_STATS (+ the cpu jiffies the dedi /proc/stat needs)."""
+    rc, o, _ = await run(DOCKER, "stats", "--no-stream", "--format", "{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}", timeout=30)
+    if rc != 0:
+        return
+    t = time.time()
+    for line in o.splitlines():
+        parts = line.strip().split("|")
+        if len(parts) != 3 or not parts[0].startswith("vps-"):
+            continue
+        nm = parts[0]
+        try:
+            cpu = float(parts[1].rstrip("%"))
+        except ValueError:
+            cpu = 0.0
+        prev = DOCKER_STATS.get(nm)
+        if prev:
+            NP_TICKS[nm[4:]] = NP_TICKS.get(nm[4:], 0.0) + cpu / 100 * CLK * max(0.0, t - prev["t"])
+        DOCKER_STATS[nm] = {"cpu": cpu, "ram": _parse_size(parts[2].split("/")[0]), "t": t}
+
+
+async def _np_provision(v, progress, fresh=True):
+    if not fresh:
+        await progress("🧹 Wiping old system…")
+        await destroy(v)
+    if not await docker_ready(0):
+        raise RuntimeError("Docker is not available on this machine: " + docker_problem())
+    ver = v["image"].split(":")[1]
+    base, tpl = np_base_image(ver), np_template(ver)
+    ready = await _image_exists(tpl)
+    await progress(f"📥 Getting Ubuntu {ver} Docker image (first time downloads it)…")
+    if not ready and not await _image_exists(base):
+        rc, _, e = await run(DOCKER, "pull", base, timeout=1500)
+        if rc != 0:
+            raise RuntimeError(f"docker pull {base} failed: {e[-400:]}")
+    await progress("📦 Creating the container…")
+    os.makedirs(vdir(v), exist_ok=True)
+    soft = await _np_create(v, tpl if ready else base)
+    ex("UPDATE vps SET mode='docker', runtime='docker', up=1 WHERE id=?", v["id"])
+    v = get_vps(v["id"])
+    await progress("⚙️ Finishing setup…" if ready else "⚙️ Installing packages (first VPS only, takes a few minutes)…")
+    if not await _wait_container_ready(v):
+        raise RuntimeError("the container started but did not become ready (check `docker logs " + cname(v) + "`)")
+    rc, e = 0, ""
+    if not ready:
+        rc, _, e = await run(*dexec(v, "/bin/bash", "-c", SETUP_NP_SH), timeout=1800)
+        if rc == 0 and "SETUP_FAILED:" not in (e or ""):
+            # every later VPS of this Ubuntu version starts from this ready-made image (fresh machine-id on first boot)
+            await run(*dexec(v, "/bin/sh", "-c", ": > /etc/machine-id; rm -f /var/lib/dbus/machine-id"), timeout=30)
+            c_rc, _, c_e = await run(DOCKER, "commit", cname(v), tpl, timeout=600)
+            if c_rc != 0:
+                log.warning("could not save the Docker template: %s", c_e[-200:])
+    await asyncio.to_thread(_reset_uptime_sync, v)
+    _SCAN[0] = 0
+    msgs = [soft] if soft else []
+    failed = re.findall(r"SETUP_FAILED:(\S+)", e or "")
+    if failed:
+        msgs.append("Could not install: " + ", ".join(failed))
+    return "\n".join(msgs)
+
+
+async def _np_sshx_link(v):
+    n = cname(v)
+    rc, _, _ = await run(DOCKER, "exec", n, "test", "-x", "/usr/local/bin/sshx", timeout=20)
+    if rc != 0:
+        try:
+            host_bin = await asyncio.to_thread(_host_sshx_sync)
+        except Exception as e:
+            raise RuntimeError(f"sshx install failed: could not download sshx ({e})")
+        rc, _, e = await run(DOCKER, "cp", host_bin, f"{n}:/usr/local/bin/sshx", timeout=60)
+        if rc != 0:
+            raise RuntimeError(f"sshx install failed: {e[-200:]}")
+        await run(DOCKER, "exec", n, "chmod", "755", "/usr/local/bin/sshx", timeout=20)
+    return await _sshx_run(v, dexec(v, "/bin/bash", "-c", "@SCRIPT@"), None)
+
+
 async def stop_vps(v):
     n = cname(v)
     await close_console(v)
+    if is_np(v):
+        await run(DOCKER, "stop", "-t", "20", n, timeout=90)
+        DOCKER_STATS.pop(n, None)
+        KEEP.pop(n, None)
+        CPU_PREV.pop(v["id"], None)
+        _SCAN[0] = 0
+        return
     pids = (await scan(0)).get(n, [])
     for sig, wait in ((signal.SIGTERM, 3), (signal.SIGKILL, 2)):
         for p in pids:
@@ -742,7 +1089,28 @@ async def stop_vps(v):
     CPU_PREV.pop(v["id"], None)
 
 
+async def _np_start(v):
+    n = cname(v)
+    if not await docker_ready(0):
+        raise RuntimeError("Docker is not available on this machine: " + docker_problem())
+    if (await scan(0)).get(n):
+        ex("UPDATE vps SET up=1 WHERE id=?", v["id"])
+        return
+    if n not in DOCKER_EXISTS:
+        raise RuntimeError("The container is missing - use Reinstall.")
+    os.makedirs(f"{vdir(v)}/tmp", exist_ok=True)
+    open(f"{vdir(v)}/started", "w").write(now().strftime("%Y-%m-%dT%H:%M:%S"))
+    _write_uptime(v)
+    rc, _, e = await run(DOCKER, "start", n, timeout=120)
+    if rc != 0:
+        raise RuntimeError(f"docker start failed: {e[-400:]}")
+    _SCAN[0] = 0
+    ex("UPDATE vps SET up=1 WHERE id=?", v["id"])
+
+
 async def start_vps(v):
+    if is_np(v):
+        return await _np_start(v)
     n = cname(v)
     await asyncio.to_thread(_prepare_sync, v)
     if (await scan(0)).get(n):
@@ -768,7 +1136,15 @@ async def start_vps(v):
 async def destroy(v):
     for c in (INFO_CACHE, DISK_CACHE, HIST):
         c.pop(v["id"], None)
-    await stop_vps(v)
+    if is_np(v):
+        await close_console(v)
+        await run(DOCKER, "rm", "-f", cname(v), timeout=120)
+        await run(DOCKER, "volume", "rm", "-f", vol_name(v), timeout=60)
+        for d_ in (DOCKER_STATS, NP_TICKS, DEDI_STATE):
+            d_.pop(cname(v) if d_ is DOCKER_STATS else v["id"], None)
+        DOCKER_EXISTS.discard(cname(v))
+    else:
+        await stop_vps(v)
     await run("rm", "-rf", vdir(v), timeout=600)
 
 
@@ -843,6 +1219,8 @@ def _save_template_sync(v, ver):
 
 async def provision(v, progress, fresh=True):
     """Download Ubuntu rootfs, unpack, configure, start and install tools. Returns a warning string or ''."""
+    if is_np(v):
+        return await _np_provision(v, progress, fresh)
     if not fresh:
         await progress("🧹 Wiping old system…")
         await destroy(v)
@@ -945,7 +1323,10 @@ async def _info(v):
     t0 = time.perf_counter()
     procs = await scan()
     node_ms = (time.perf_counter() - t0) * 1000
-    if not os.path.isdir(rootfs(v)):
+    if is_np(v):
+        if _DOCKER[1] and n not in DOCKER_EXISTS and not procs.get(n):
+            return {"state": "missing", "node_ms": node_ms}
+    elif not os.path.isdir(rootfs(v)):
         return {"state": "missing", "node_ms": node_ms}
     pids = procs.get(n)
     if not pids:
@@ -955,6 +1336,14 @@ async def _info(v):
     except OSError:
         started = ""
     d = {"state": "running", "started": started, "cpu": 0.0, "ram": 0.0, "disk": None, "net": None, "ping": None, "node_ms": node_ms}
+    if is_np(v):
+        st = DOCKER_STATS.get(n)
+        fresh_ = bool(st) and time.time() - st["t"] < 20
+        d["cpu"] = st["cpu"] if fresh_ else 0.0
+        d["ram"] = st["ram"] / 1048576 if fresh_ else 0.0
+        d["ping"] = await _tcp_ping()
+        d["disk"] = await np_disk_gb(v)
+        return d
     ticks, rss = await asyncio.to_thread(_stats_sync, pids)
     d["ram"] = rss / 1048576
     tnow = time.time()
@@ -973,18 +1362,49 @@ async def _info(v):
     return d
 
 
+def _host_sshx_sync():
+    """The sshx binary extracted on the host (used to copy it into Docker VPS)."""
+    dst = f"{BIN_DIR}/sshx-bin"
+    if os.path.isfile(dst):
+        return dst
+    url = SSHX_SRC.get(ARCH)
+    if not url:
+        raise RuntimeError(f"no sshx build for {ARCH}")
+    tgz = f"{BIN_DIR}/sshx.tar.gz"
+    if not os.path.isfile(tgz):
+        _download(url, tgz)
+    with tarfile.open(tgz) as t:
+        m = next((m for m in t.getmembers() if m.isfile() and os.path.basename(m.name) == "sshx"), None)
+        if not m:
+            raise RuntimeError("sshx archive has no binary")
+        with t.extractfile(m) as src, open(dst, "wb") as out:
+            shutil.copyfileobj(src, out)
+    os.chmod(dst, 0o755)
+    return dst
+
+
 async def sshx_link(v):
-    n = cname(v)
+    if is_np(v):
+        return await _np_sshx_link(v)
     try:
         await asyncio.to_thread(_ensure_sshx_sync, v)
     except Exception as e:
         raise RuntimeError(f"sshx install failed: could not download sshx ({e})")
+    return await _sshx_run(v, None, None)
+
+
+async def _sshx_run(v, argv, env):
+    n = cname(v)
     tag = secrets.token_hex(4)
+    os.makedirs(f"{vdir(v)}/tmp", exist_ok=True)
     out_path = f"{vdir(v)}/tmp/sshx_out_{tag}.log"
     script = SSHX_SH.replace("@LOG@", f"/tmp/sshx_{tag}.log")
     out = open(out_path, "wb")
-    # no --kill-on-exit here: sshx must keep running after this helper shell exits
-    p = await asyncio.create_subprocess_exec(*proot_cmd(v, "/bin/bash", "-c", script), env=penv(v),
+    if argv is None:      # proot: no --kill-on-exit here, sshx must keep running after this helper shell exits
+        argv, env = proot_cmd(v, "/bin/bash", "-c", script), penv(v)
+    else:
+        argv = [script if a == "@SCRIPT@" else a for a in argv]
+    p = await asyncio.create_subprocess_exec(*argv, env=env,
                                              stdin=asyncio.subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
     out.close()
     KEEP[f"{n}-sshx-{tag}"] = p
@@ -1100,8 +1520,11 @@ async def _kill_proc(p):
 
 
 async def close_console(v):
-    for p in CONSOLES.pop(cname(v), []):
+    had = CONSOLES.pop(cname(v), [])
+    for p in had:
         await _kill_proc(p)
+    if had and is_np(v):      # killing `docker exec` does not stop the process inside the container
+        await run(DOCKER, "exec", cname(v), "pkill", "-x", "ttyd", timeout=15)
 
 
 async def _spawn_tunnel(cmd, pattern, log_path, wait=45):
@@ -1128,18 +1551,36 @@ async def console_link(v):
     """Start a password-protected web terminal for the VPS and return {'url','user','pw','via'}."""
     n = cname(v)
     await close_console(v)
+    np_ = is_np(v)
+    thost = "127.0.0.1"          # where the tunnel / port check reach ttyd (a Docker VPS has its own network: use its IP)
     try:
-        await asyncio.to_thread(_vps_bin_sync, v, "ttyd")
+        if np_:
+            host_bin = await asyncio.to_thread(_host_bin_sync, "ttyd")
+            rc, _, e = await run(DOCKER, "cp", host_bin, f"{n}:/usr/local/bin/ttyd", timeout=60)
+            if rc != 0:
+                raise RuntimeError(e[-200:])
+            await run(DOCKER, "exec", n, "chmod", "755", "/usr/local/bin/ttyd", timeout=20)
+            rc, o, _ = await run(DOCKER, "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", n, timeout=20)
+            if rc != 0 or not o.split():
+                raise RuntimeError("could not find the container's IP address")
+            thost = o.split()[0]
+        else:
+            await asyncio.to_thread(_vps_bin_sync, v, "ttyd")
     except Exception as e:
-        raise RuntimeError(f"could not download ttyd: {e}")
+        raise RuntimeError(f"could not set up ttyd: {e}")
     os.makedirs(f"{vdir(v)}/tmp", exist_ok=True)
     port, user, pw = _free_port(), "vps", secrets.token_urlsafe(9)
     tlog = f"{vdir(v)}/tmp/ttyd.log"
     lf = open(tlog, "wb")
-    ttyd = await asyncio.create_subprocess_exec(
-        *proot_cmd(v, "/usr/local/bin/ttyd", "-W", "-i", "lo", "-p", str(port), "-c", f"{user}:{pw}", "/bin/bash", "-l",
-                   kill_on_exit=True),
-        env=penv(v), stdin=asyncio.subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True)
+    if np_:
+        ttyd = await asyncio.create_subprocess_exec(
+            *dexec(v, "/usr/local/bin/ttyd", "-W", "-p", str(port), "-c", f"{user}:{pw}", "/bin/bash", "-l"),
+            stdin=asyncio.subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True)
+    else:
+        ttyd = await asyncio.create_subprocess_exec(
+            *proot_cmd(v, "/usr/local/bin/ttyd", "-W", "-i", "lo", "-p", str(port), "-c", f"{user}:{pw}", "/bin/bash", "-l",
+                       kill_on_exit=True),
+            env=penv(v), stdin=asyncio.subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True)
     lf.close()
     procs = [ttyd]
     up = False
@@ -1148,7 +1589,7 @@ async def console_link(v):
         if ttyd.returncode is not None:
             break
         try:
-            with socket.create_connection(("127.0.0.1", port), 0.5):
+            with socket.create_connection((thost, port), 0.5):
                 up = True
                 break
         except OSError:
@@ -1156,12 +1597,14 @@ async def console_link(v):
     if not up:
         tail = ANSI_RE.sub("", open(tlog, errors="replace").read())[-250:]
         await _kill_proc(ttyd)
+        if np_:
+            await run(DOCKER, "exec", n, "pkill", "-x", "ttyd", timeout=15)
         raise RuntimeError(f"web terminal did not start: {tail or 'no output'}")
 
     errors, url, via = [], None, None
     try:   # 1) Cloudflare quick tunnel (HTTPS, no account)
         cf = await asyncio.to_thread(_host_bin_sync, "cloudflared")
-        p, u, txt = await _spawn_tunnel([cf, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate",
+        p, u, txt = await _spawn_tunnel([cf, "tunnel", "--url", f"http://{thost}:{port}", "--no-autoupdate",
                                          "--protocol", "http2"], r"https://[a-z0-9-]+\.trycloudflare\.com",
                                         f"{vdir(v)}/tmp/cf.log", 45)
         if u:
@@ -1175,7 +1618,7 @@ async def console_link(v):
     if not url:   # 2) Pinggy (needs an ssh client on the bot's machine)
         if shutil.which("ssh"):
             p, u, txt = await _spawn_tunnel(
-                ["ssh", "-p", "443", f"-R0:127.0.0.1:{port}", "-o", "StrictHostKeyChecking=no",
+                ["ssh", "-p", "443", f"-R0:{thost}:{port}", "-o", "StrictHostKeyChecking=no",
                  "-o", "UserKnownHostsFile=/dev/null", "-o", "ServerAliveInterval=30",
                  "-o", "ExitOnForwardFailure=yes", "a.pinggy.io"],
                 r"https://[A-Za-z0-9.-]+\.pinggy\.link", f"{vdir(v)}/tmp/pinggy.log", 30)
@@ -1646,7 +2089,7 @@ async def build_panel(v, frame=None):
     else:
         lvl = "—"
         e.description = badge + "\n" + ("*Press* **▶ Start** *to boot this VPS.*" if st != "missing" else "*Press* **Reinstall** *to rebuild it.*")
-    e.add_field(name="🐧 System", value=f"`{OS_NAME.get(v['image'], v['image'])}`", inline=True)
+    e.add_field(name="🐧 System", value=f"`{OS_NAME.get(v['image'], v['image'])}` • `{rt_name(v)}`", inline=True)
     e.add_field(name="🏷️ Hostname", value=f"`{hostname_of(v)}`", inline=True)
     e.add_field(name="🖧 Node", value=f"`{(get_node(v['node_id']) or {'name': '?'})['name']}`", inline=True)
     if st == "running":
@@ -1974,7 +2417,20 @@ async def apply_edit(v, ram, cpu, disk, add_days=0):
     elif disk > v["disk"]:
         notes.append(f"💽 Disk quota raised to **{disk} GB** (soft quota).")
     ex("UPDATE vps SET ram=?, cpu=?, disk=? WHERE id=?", ram, cpu, disk, v["id"])
-    if ram != v["ram"] or cpu != v["cpu"]:
+    if is_np(v):
+        if disk != v["disk"]:
+            notes.append(f"💽 Disk recorded as **{disk} GB**. Docker cannot resize a container's disk limit live – it applies on Reinstall.")
+        if ram != v["ram"] or cpu != v["cpu"]:
+            nv = get_vps(v["id"])
+            if is_dedi(nv):
+                cores = dedi_cores(nv)
+                cpu_args = ["--cpuset-cpus", ",".join(map(str, cores)), "--cpus", str(len(cores))]
+            else:
+                cpu_args = ["--cpus", str(max(1, min(cpu, len(os.sched_getaffinity(0)))))]
+            rc, _, e = await run(DOCKER, "update", "--memory", f"{ram}g", "--memory-swap", f"{ram}g", *cpu_args, cname(v), timeout=60)
+            notes.append("🧠 RAM/CPU applied live to the container (hard limits)." if rc == 0
+                         else f"⚠️ Saved, but `docker update` failed: {e[-150:]}")
+    elif ram != v["ram"] or cpu != v["cpu"]:
         notes.append("🧠 RAM/CPU updated (shared mode – shown on the panel).")
     if add_days:
         base = max(now(), datetime.fromisoformat(v["expires"])) if v["expires"] else now()
@@ -1984,7 +2440,12 @@ async def apply_edit(v, ram, cpu, disk, add_days=0):
     return notes
 
 
-async def deploy_flow(ctx, owner, ram, cpu, disk, free=False, days=None, dedi=False):
+async def deploy_flow(ctx, owner, ram, cpu, disk, free=False, days=None, dedi=False, noproot=False):
+    if noproot and not await docker_ready(0):
+        return await ctx.send(embed=bad("Docker is not available",
+                                        f"`noproot` VPS are real Docker containers, but Docker cannot be reached from the bot:\n```{docker_problem()[:400]}```"
+                                        "Install Docker on the machine the bot runs on (the bot needs the `docker` CLI and access to the daemon), "
+                                        "or create this VPS without `noproot`."))
     if not is_admin(owner):
         lim, cnt = user_limit(owner.id), user_count(owner.id)
         if cnt >= lim:
@@ -2005,8 +2466,9 @@ async def deploy_flow(ctx, owner, ram, cpu, disk, free=False, days=None, dedi=Fa
        make_hostname(owner.name, vid))
     if dedi:
         ex("UPDATE vps SET dedi=1 WHERE id=?", vid)
+    ex("UPDATE vps SET runtime=? WHERE id=?", "docker" if noproot else "proot", vid)
     v = get_vps(vid)
-    prog = Progress("Creating your VPS", 3)
+    prog = Progress("Creating your VPS" + (" (Docker)" if noproot else ""), 3)
     await prog.start(ctx.send)
     try:
         issues = await provision(v, prog)
@@ -2024,9 +2486,12 @@ async def deploy_flow(ctx, owner, ram, cpu, disk, free=False, days=None, dedi=Fa
     det.add_field(name="🆔 VPS", value=f"#{vps_number(v)} • `{vid}`", inline=True)
     det.add_field(name="🏷️ Hostname", value=f"`{hostname_of(v)}`", inline=True)
     det.add_field(name="🖧 Node", value=f"`{get_node(v['node_id'])['name']}`", inline=True)
-    det.add_field(name="🐧 OS", value=f"`{OS_NAME.get(image, image)}`", inline=True)
+    det.add_field(name="🐧 OS", value=f"`{OS_NAME.get(image, image)}` • `{rt_name(v)}`", inline=True)
     det.add_field(name="📅 Expires", value=exp_rel(v), inline=True)
-    kind_ram, kind_cpu = ("plan view", f"pinned to {len(dedi_cores(v))}") if is_dedi(v) else ("shared", "shared")
+    if is_np(v):
+        kind_ram, kind_cpu = (("hard limit • plan view", f"pinned to {len(dedi_cores(v))}") if is_dedi(v) else ("hard limit", "hard limit"))
+    else:
+        kind_ram, kind_cpu = ("plan view", f"pinned to {len(dedi_cores(v))}") if is_dedi(v) else ("shared", "shared")
     det.add_field(name="📦 Resources", value=f"```\nRAM   {ram} GB  ({kind_ram})\nCPU   {cpu} core{'s' if cpu != 1 else ''}  ({kind_cpu})\nDISK  {disk} GB  ({v['mode']})\n```", inline=False)
     det.add_field(name="🎛️ Control", value=f"Use the buttons below, or `{PREFIX}manage` in any channel the bot can see (or right here in DMs).\n"
                                          f"Press **SSHX** or **Console** to get your terminal – the link is always sent privately here.", inline=False)
@@ -2302,6 +2767,10 @@ async def on_ready():
     except FileNotFoundError:
         rc, o, e = 1, "", "proot not found - run: apt install proot"
     log.info("Logged in as %s | proot: %s", bot.user, o.splitlines()[0] if rc == 0 and o else f"ERROR {e}")
+    if await docker_ready(0):
+        log.info("docker: daemon reachable - noproot VPS are available")
+    else:
+        log.warning("docker: %s -> `noproot` VPS cannot be created or started until Docker works", docker_problem())
     # server renamed? rewrite every VPS hostname to  <servername>-<user>-<id>  (the bot re-applies it inside each VPS below)
     for r in q("SELECT id, hostname FROM vps WHERE hostname IS NOT NULL AND hostname<>''"):
         parts = r["hostname"].rsplit("-", 2)
@@ -2320,7 +2789,7 @@ async def on_ready():
         except Exception:
             log.exception("prepare %s failed", r["id"])
     for r in q("SELECT * FROM vps WHERE up=1"):          # bring VPS back after a host/container restart
-        if not expired(r) and os.path.isdir(rootfs(r)):
+        if not expired(r) and (is_np(r) or os.path.isdir(rootfs(r))):
             try:
                 await start_vps(r)
             except Exception as ex_:
@@ -2338,7 +2807,7 @@ async def on_ready():
         for r in q("SELECT id, owner, dm_msg FROM vps WHERE dm_msg IS NOT NULL"):
             bot.add_view(Panel(r["id"], r["owner"], admin_view=is_admin_id(r["owner"]), persistent=True), message_id=r["dm_msg"])
     await refresh_fleet()
-    for t in (expiry_task, fleet_task, presence_task, dash_task, uptime_task, dedi_task):
+    for t in (expiry_task, fleet_task, presence_task, dash_task, uptime_task, dedi_task, docker_stats_task):
         if not t.is_running():
             t.start()
 
@@ -2430,14 +2899,16 @@ def help_embed(key):
                          f"🔒 SSHX links and console logins are always sent to your **DMs**.")
     elif key == "admins":
         e.title = "🛠️  Admin commands"
-        e.description = (f"`{p}create <ram> <cpu> <storage> @user [days]` – create a VPS of any size\n"
-                         f"`{p}create-dedi <ram> <cpu> <storage> @user [days]` – VPS that shows only its own plan\n"
+        e.description = (f"`{p}create <ram> <cpu> <storage> @user [days]` – proot VPS of any size\n"
+                         f"`{p}create-dedi <ram> <cpu> <storage> @user [days]` – proot VPS that shows only its own plan\n"
+                         f"Add **noproot** at the end of either one → a real **Docker** VPS (systemd, Pterodactyl-ready, hard limits)\n"
+                         f"`{p}freedeploy proot enable|disable` – should `{p}deploy` make proot or normal Docker VPS\n"
                          f"`{p}editvps <vps_id> <ram> <cpu> <disk>` – edit a VPS (disk grows live)\n"
-                         f"`{p}renew <vps_id> <days>` • `{p}delete-vps @user <vps_id>`\n"
+                         f"`{p}renew <vps_id> <days>` • `{p}delete-vps @user <vps_id>` • `{p}delete-vps-all [@user]` • `{p}delete-vps-all-dm-msg [@user]` (also DMs the users)\n"
                          f"`{p}purge-protect <vps_id> on|off`\n"
                          f"`{p}userlimit @user [n|reset]` • `{p}defaultlimit [n]`\n"
                          f"`{p}slotlimit set|add|remove <n>` – total VPS slots (e.g. `{p}slotlimit set 50`)\n"
-                         f"`{p}freedeploy enable|disable|spec <ram> <cpu> <disk>|limit <n>`\n"
+                         f"`{p}freedeploy enable|disable|proot enable|disable|spec <ram> <cpu> <disk>|limit <n>`\n"
                          f"`{p}admin-add @user` • `{p}admin-remove @user` • `{p}admin-list`")
     elif key == "nodes":
         e.title = "🖧  Nodes & dashboard"
@@ -2684,7 +3155,7 @@ async def list_cmd(ctx, user: discord.User = None):
     lines = []
     for r in rows:
         dot = "🟢" if procs.get(f"vps-{r['id']}") else "🔴"
-        lines.append(f"{dot} `{r['id']}` <@{r['owner']}> • {OS_NAME.get(r['image'], r['image'])} • `{r['ram']}GB/{r['cpu']}c/{r['disk']}GB` • node {r['node_id']} • {exp_rel(r)}")
+        lines.append(f"{dot} `{r['id']}` <@{r['owner']}> • {OS_NAME.get(r['image'], r['image'])} • {'🐳' if is_np(r) else '🧩'}{rt_name(r)} • `{r['ram']}GB/{r['cpu']}c/{r['disk']}GB` • node {r['node_id']} • {exp_rel(r)}")
     text, shown = "", 0
     for ln in lines:
         if len(text) + len(ln) > 3600:
@@ -2699,23 +3170,47 @@ async def list_cmd(ctx, user: discord.User = None):
     await loading_done(lm, brand(e), min_wait=1.0, t0=t0)
 
 
+NOPROOT_WORDS = {"noproot", "no-proot", "np", "docker"}
+
+
+def parse_create_opts(opts):
+    """[days] [noproot] in any order -> (days or None, noproot). Raises ValueError on anything else."""
+    days, np_ = None, False
+    for o in opts:
+        if o.lower() in NOPROOT_WORDS:
+            np_ = True
+        elif o.isdigit():
+            days = int(o)
+        else:
+            raise ValueError(o)
+    return days, np_
+
+
 @bot.command(name="create")
 @admin_only
-async def create(ctx, ram: int, cpu: int, storage: int, user: discord.User, days: int = None):
-    if min(ram, cpu, storage) < 1 or (days is not None and days < 0):
+async def create(ctx, ram: int, cpu: int, storage: int, user: discord.User, *opts: str):
+    try:
+        days, np_ = parse_create_opts(opts)
+    except ValueError:
+        return await ctx.send(embed=caution("Wrong usage", f"`{PREFIX}create <ram> <cpu> <storage> @user [days] [noproot]`"))
+    if min(ram, cpu, storage) < 1:
         return await ctx.send(embed=caution("Check your numbers", "RAM, CPU and storage must be at least 1."))
-    await deploy_flow(ctx, user, ram, cpu, storage, days=days)
+    await deploy_flow(ctx, user, ram, cpu, storage, days=days, noproot=np_)
 
 
 @bot.command(name="create-dedi", aliases=["creatededi"])
 @admin_only
-async def create_dedi(ctx, ram: int, cpu: int, storage: int, user: discord.User, days: int = None):
-    if min(ram, cpu, storage) < 1 or (days is not None and days < 0):
-        return await ctx.send(embed=caution("Wrong usage", f"`{PREFIX}create-dedi <ram> <cpu> <storage> @user [days]`"))
+async def create_dedi(ctx, ram: int, cpu: int, storage: int, user: discord.User, *opts: str):
+    try:
+        days, np_ = parse_create_opts(opts)
+    except ValueError:
+        return await ctx.send(embed=caution("Wrong usage", f"`{PREFIX}create-dedi <ram> <cpu> <storage> @user [days] [noproot]`"))
+    if min(ram, cpu, storage) < 1:
+        return await ctx.send(embed=caution("Wrong usage", f"`{PREFIX}create-dedi <ram> <cpu> <storage> @user [days] [noproot]`"))
     host = len(os.sched_getaffinity(0))
     if cpu > host:
         return await ctx.send(embed=bad("Too many cores", f"This server has **{host}** cores."))
-    await deploy_flow(ctx, user, ram, cpu, storage, days=days, dedi=True)
+    await deploy_flow(ctx, user, ram, cpu, storage, days=days, dedi=True, noproot=np_)
 
 
 @tasks.loop(seconds=2)
@@ -2723,7 +3218,15 @@ async def dedi_task():
     procs = await scan()
     for v in q("SELECT * FROM vps WHERE dedi=1"):
         try:
-            if os.path.isdir(rootfs(v)):
+            if is_np(v):
+                n = cname(v)
+                if n in procs:
+                    st = DOCKER_STATS.get(n) or {"ram": 0}
+                    await asyncio.to_thread(_dedi_write_sync, v, procs[n], (NP_TICKS.get(v["id"], 0.0), int(st["ram"])))
+                    used = await np_disk_gb(v)
+                    if used is not None:
+                        await asyncio.to_thread(_dedi_df_sync, v, used)
+            elif os.path.isdir(rootfs(v)):
                 await asyncio.to_thread(_dedi_write_sync, v, procs.get(cname(v), []))
                 used = DISK_CACHE.get(v["id"], (0, None))
                 if time.time() - used[0] > 60:
@@ -2736,6 +3239,17 @@ async def dedi_task():
             log.warning("dedi refresh failed for %s", v["id"], exc_info=True)
 
 
+@tasks.loop(seconds=3)
+async def docker_stats_task():
+    """Live CPU/RAM of the Docker (noproot) VPS - one `docker stats` call for all of them."""
+    if not has_docker_vps() or not await docker_ready():
+        return
+    try:
+        await docker_stats_update()
+    except Exception:
+        log.debug("docker stats failed", exc_info=True)
+
+
 @bot.command(name="deploy")
 async def deploy(ctx):
     if get_set("free_enabled", "0") != "1":
@@ -2743,7 +3257,8 @@ async def deploy(ctx):
     limit = int(get_set("free_limit", "1"))
     if q("SELECT COUNT(*) c FROM vps WHERE owner=? AND free=1", ctx.author.id)[0]["c"] >= limit:
         return await ctx.send(embed=bad("Limit reached", f"You can only deploy {limit} free VPS."))
-    await deploy_flow(ctx, ctx.author, int(get_set("free_ram", "2")), int(get_set("free_cpu", "1")), int(get_set("free_disk", "10")), free=True)
+    await deploy_flow(ctx, ctx.author, int(get_set("free_ram", "2")), int(get_set("free_cpu", "1")), int(get_set("free_disk", "10")), free=True,
+                      noproot=get_set("free_proot", "1") != "1")
 
 
 @bot.group(name="freedeploy", invoke_without_command=True)
@@ -2751,7 +3266,9 @@ async def freedeploy(ctx):
     on = get_set("free_enabled", "0") == "1"
     await ctx.send(embed=note("Free Deploy", f"**Status:** {'🟢 Enabled' if on else '🔴 Disabled'}\n"
                               f"**Spec:** {get_set('free_ram', '2')} GB RAM • {get_set('free_cpu', '1')} CPU • {get_set('free_disk', '10')} GB disk\n"
-                              f"**Limit per user:** {get_set('free_limit', '1')}"))
+                              f"**Limit per user:** {get_set('free_limit', '1')}\n"
+                              f"**Free VPS type:** {'🧩 proot' if get_set('free_proot', '1') == '1' else '🐳 normal Docker VPS (no proot)'}  "
+                              f"– change with `{PREFIX}freedeploy proot enable|disable`"))
 
 
 @freedeploy.command(name="enable")
@@ -2766,6 +3283,24 @@ async def fd_enable(ctx):
 async def fd_disable(ctx):
     put_set("free_enabled", "0")
     await ctx.send(embed=bad("Free deploy disabled", f"`{PREFIX}deploy` is turned off."))
+
+
+@freedeploy.command(name="proot")
+@admin_only
+async def fd_proot(ctx, state: str = ""):
+    st = state.lower()
+    if st in ("enable", "on", "yes", "1"):
+        put_set("free_proot", "1")
+        return await ctx.send(embed=good("Free deploy: proot ON", f"`{PREFIX}deploy` now creates **proot** VPS."))
+    if st in ("disable", "off", "no", "0"):
+        put_set("free_proot", "0")
+        msg = f"`{PREFIX}deploy` now creates **normal Docker VPS (no proot)**."
+        if not await docker_ready(0):
+            msg += f"\n⚠️ Docker is not reachable right now, so deploys will fail until it is:\n```{docker_problem()[:300]}```"
+        return await ctx.send(embed=good("Free deploy: proot OFF", msg))
+    on = get_set("free_proot", "1") == "1"
+    await ctx.send(embed=note("Free deploy • proot", f"**Now:** {'🟢 enabled (proot VPS)' if on else '🔴 disabled (normal Docker VPS)'}\n"
+                              f"`{PREFIX}freedeploy proot enable` • `{PREFIX}freedeploy proot disable`"))
 
 
 @freedeploy.command(name="spec")
@@ -2795,6 +3330,120 @@ async def delete_vps(ctx, user: discord.User, vps_id: str):
     ex("DELETE FROM vps WHERE id=?", v["id"])
     poke()
     await m.edit(embed=good("VPS Deleted", f"`{v['id']}` owned by {user.mention} was removed."))
+
+
+DELETE_ALL_DM = (
+    "📢 4Deploy VPS Update\n"
+    "Your previous VPS has been deleted to make room for more users on our shared network.\n"
+    "Don't worry! You can claim a new VPS directly through our Discord bot using the `/4deploy` command.\n"
+    "Thank you for your understanding and support! ❤️\n"
+    "— KlyroCloud Team"
+)
+
+
+class ConfirmDeleteAll(discord.ui.View):
+    """Yes / No buttons for delete-vps-all. Only the admin who ran the command can press them."""
+    def __init__(self, author_id, rows, label, send_dm=False):
+        super().__init__(timeout=45)
+        self.author_id, self.rows, self.label, self.send_dm = author_id, rows, label, send_dm
+        self.msg, self.done = None, False
+
+    async def interaction_check(self, i):
+        if i.user.id != self.author_id:
+            await i.response.send_message(embed=bad("Not for you", "Only the admin who ran this command can answer.", chrome=False), ephemeral=True)
+            return False
+        return True
+
+    def _lock(self):
+        self.done = True
+        for c in self.children:
+            c.disabled = True
+
+    @discord.ui.button(label="Yes, delete all", emoji="🗑️", style=discord.ButtonStyle.danger)
+    async def yes(self, i, b):
+        if self.done:
+            return
+        self._lock()
+        total, ok, failed, owners = len(self.rows), 0, [], []
+        await i.response.edit_message(embed=note("Deleting…", f"{SPIN[0]} removing **{total}** VPS ({self.label})", chrome=False), view=self)
+        for r in self.rows:
+            v = get_vps(r["id"])
+            if not v:
+                continue
+            try:
+                await destroy(v)
+                ex("DELETE FROM vps WHERE id=?", v["id"])
+                ok += 1
+                if v["owner"] not in owners:
+                    owners.append(v["owner"])
+            except Exception as e:
+                log.exception("delete-vps-all: %s", v["id"])
+                failed.append(f"`{v['id']}`: {str(e)[:80]}")
+        poke()
+        txt = f"Deleted **{ok}** of **{total}** VPS ({self.label})."
+        if self.send_dm:
+            await i.edit_original_response(embed=note("Sending DMs…", f"{SPIN[0]} deleted **{ok}** VPS, messaging **{len(owners)}** user(s)", chrome=False), view=None)
+            sent, dm_failed = 0, 0
+            for uid in owners:
+                try:
+                    u = bot.get_user(uid) or await bot.fetch_user(uid)
+                    await u.send(DELETE_ALL_DM)
+                    sent += 1
+                except (discord.HTTPException, discord.NotFound):   # DMs closed / user gone
+                    dm_failed += 1
+                await asyncio.sleep(0.6)                              # stay under Discord's rate limit
+            txt += f"\n📩 DM sent to **{sent}** user(s)" + (f", **{dm_failed}** could not be messaged (DMs closed)." if dm_failed else ".")
+        if failed:
+            txt += "\n\n**Failed:**\n" + "\n".join(failed[:10])
+            emb = caution("Finished with errors", txt)
+        else:
+            emb = good("All VPS deleted", txt)
+        await i.edit_original_response(embed=emb, view=None)
+        self.stop()
+
+    @discord.ui.button(label="No, cancel", emoji="✖️", style=discord.ButtonStyle.secondary)
+    async def no(self, i, b):
+        if self.done:
+            return
+        self._lock()
+        await i.response.edit_message(embed=note("Cancelled", "No VPS were deleted.", chrome=False), view=None)
+        self.stop()
+
+    async def on_timeout(self):
+        if self.done:
+            return
+        self._lock()
+        if self.msg:
+            try:
+                await self.msg.edit(embed=note("Cancelled", "No answer in 45 seconds - no VPS were deleted.", chrome=False), view=None)
+            except discord.HTTPException:
+                pass
+
+
+async def _ask_delete_all(ctx, user, send_dm):
+    rows = q("SELECT * FROM vps WHERE owner=?", user.id) if user else q("SELECT * FROM vps")
+    label = f"owned by {user.mention}" if user else "every user"
+    if not rows:
+        return await ctx.send(embed=note("Nothing to delete", "There are no VPS" + (f" for {user.mention}." if user else " at all."), chrome=False))
+    view = ConfirmDeleteAll(ctx.author.id, rows, label, send_dm)
+    extra = "\n📩 Every affected user will also get a **DM** about it." if send_dm else ""
+    view.msg = await ctx.send(embed=caution("⚠️ Delete ALL VPS?",
+                                            f"This will **permanently delete {len(rows)} VPS** ({label}) and all their data.{extra}\n"
+                                            "This cannot be undone.\n\n**Are you sure?**"), view=view)
+
+
+@bot.command(name="delete-vps-all", aliases=["deletevpsall", "deleteallvps"])
+@admin_only
+async def delete_vps_all(ctx, user: discord.User = None):
+    """Deletes the VPS only - no DM."""
+    await _ask_delete_all(ctx, user, False)
+
+
+@bot.command(name="delete-vps-all-dm-msg", aliases=["deletevpsalldmmsg"])
+@admin_only
+async def delete_vps_all_dm(ctx, user: discord.User = None):
+    """Deletes the VPS and sends the DELETE_ALL_DM message to every affected user."""
+    await _ask_delete_all(ctx, user, True)
 
 
 @bot.command(name="renew")
